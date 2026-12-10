@@ -20,8 +20,8 @@ const CONFIG = {
   // 若习惯硬编码口令，也可直接把下方改成你自己的 32 位随机串（优先生效）
   SECRET_TOKEN: 'CHANGE_ME_TO_A_LONG_RANDOM_TOKEN',
 
-  // 【核心开关 1】输出模式：'gdoc' | 'markdown' | 'both'（默认 'both'：Google 文档与通用 Markdown 全都有）
-  OUTPUT_MODE: 'both',
+  // 【核心开关 1】输出模式：'markdown'（默认·零冗余全平台通用） | 'gdoc'（仅原生 Google 文档） | 'both'（两者双存）
+  OUTPUT_MODE: 'markdown',
 
   // 【核心开关 2】Markdown 配图方式：
   //   'remote_url'   → 保留原图 URL（单文件最轻量，导入 Notion 时图片自动渲染）
@@ -167,19 +167,20 @@ function testWithSampleXArticle() {
 function clipUrlToDrive_(url, userNote, outputMode, mdImageMode) {
   const targetFolder = resolveTargetFolder_();
   const parsed = parseSourceUrl_(url, userNote);
+  const imgCache = {};
 
   let gdocRes = null;
   let mdRes = null;
 
   if (outputMode === 'gdoc' || outputMode === 'both') {
-    gdocRes = writeToGoogleDoc_(parsed, targetFolder);
+    gdocRes = writeToGoogleDoc_(parsed, targetFolder, imgCache);
   }
   if (outputMode === 'markdown' || outputMode === 'both') {
     const mdFolder =
       outputMode === 'both' && CONFIG.MD_SUBFOLDER_NAME
         ? getOrCreateSubfolder_(targetFolder, CONFIG.MD_SUBFOLDER_NAME)
         : targetFolder;
-    mdRes = writeToMarkdown_(parsed, mdFolder, mdImageMode);
+    mdRes = writeToMarkdown_(parsed, mdFolder, mdImageMode, imgCache);
   }
 
   const primaryTitle =
@@ -503,7 +504,7 @@ function parseSimpleMarkdownToBlocks_(md) {
 
 /* ==================== 渲染器 1：原生 Google 文档 ==================== */
 
-function writeToGoogleDoc_(parsed, targetFolder) {
+function writeToGoogleDoc_(parsed, targetFolder, imgCache) {
   const dedupe = resolveNameOrExisting_(targetFolder, parsed.baseName, '');
   if (dedupe.existing) {
     return {
@@ -522,7 +523,7 @@ function writeToGoogleDoc_(parsed, targetFolder) {
     appendMetaBlock_(body, parsed);
 
     if (parsed.coverUrl) {
-      if (CONFIG.INSERT_IMAGES && imgCount < CONFIG.MAX_IMAGES_PER_DOC && insertImageSafe_(body, parsed.coverUrl)) {
+      if (CONFIG.INSERT_IMAGES && imgCount < CONFIG.MAX_IMAGES_PER_DOC && insertImageSafe_(body, parsed.coverUrl, imgCache)) {
         imgCount++;
       } else {
         body.appendParagraph('[封面图链接] ' + parsed.coverUrl);
@@ -545,7 +546,7 @@ function writeToGoogleDoc_(parsed, targetFolder) {
       } else if (b.type === 'video') {
         body.appendParagraph('[附视频链接] ' + b.url);
       } else if (b.type === 'img') {
-        if (CONFIG.INSERT_IMAGES && imgCount < CONFIG.MAX_IMAGES_PER_DOC && insertImageSafe_(body, b.url)) {
+        if (CONFIG.INSERT_IMAGES && imgCount < CONFIG.MAX_IMAGES_PER_DOC && insertImageSafe_(body, b.url, imgCache)) {
           imgCount++;
         } else {
           body.appendParagraph('[配图链接' + (b.alt && b.alt !== '配图' ? '：' + b.alt : '') + '] ' + b.url);
@@ -566,7 +567,7 @@ function writeToGoogleDoc_(parsed, targetFolder) {
 
 /* ==================== 渲染器 2：标准 Markdown (.md) ==================== */
 
-function writeToMarkdown_(parsed, mdFolder, mdImageMode) {
+function writeToMarkdown_(parsed, mdFolder, mdImageMode, imgCache) {
   const dedupe = resolveNameOrExisting_(mdFolder, parsed.baseName, '.md');
   if (dedupe.existing) {
     return {
@@ -586,11 +587,10 @@ function writeToMarkdown_(parsed, mdFolder, mdImageMode) {
       return imgUrl;
     }
     try {
-      const fetchUrl = normalizeImageUrlForDocs_(imgUrl);
-      const resp = UrlFetchApp.fetch(fetchUrl, { muteHttpExceptions: true });
-      if (resp.getResponseCode() !== 200) return imgUrl;
-      const blob = resp.getBlob();
-      const ct = String(blob.getContentType() || '').toLowerCase();
+      const fetched = fetchImageBlobCached_(imgUrl, imgCache);
+      if (!fetched) return imgUrl;
+      const blob = fetched.blob;
+      const ct = fetched.contentType;
       let ext = 'jpg';
       if (ct.indexOf('png') >= 0) ext = 'png';
       else if (ct.indexOf('gif') >= 0) ext = 'gif';
@@ -601,7 +601,7 @@ function writeToMarkdown_(parsed, mdFolder, mdImageMode) {
         assetSubfolder = getOrCreateSubfolder_(assetsRoot, assetSlug);
       }
       const imgFileName = fileStem + '.' + ext;
-      assetSubfolder.createFile(blob.setName(imgFileName));
+      assetSubfolder.createFile(blob.copyBlob ? blob.copyBlob().setName(imgFileName) : blob.setName(imgFileName));
       assetsSaved++;
       return './assets/' + assetSlug + '/' + imgFileName;
     } catch (_) {
@@ -782,17 +782,34 @@ function normalizeImageUrlForDocs_(imgUrl) {
   return u;
 }
 
-function insertImageSafe_(body, imgUrl) {
+function fetchImageBlobCached_(imgUrl, imgCache) {
+  const fetchUrl = normalizeImageUrlForDocs_(imgUrl);
+  if (imgCache && Object.prototype.hasOwnProperty.call(imgCache, fetchUrl)) {
+    return imgCache[fetchUrl];
+  }
+  const resp = UrlFetchApp.fetch(fetchUrl, { muteHttpExceptions: true });
+  if (resp.getResponseCode() !== 200) {
+    if (imgCache) imgCache[fetchUrl] = null;
+    return null;
+  }
+  const blob = resp.getBlob();
+  const entry = {
+    blob: blob,
+    contentType: String(blob.getContentType() || '').toLowerCase(),
+  };
+  if (imgCache) imgCache[fetchUrl] = entry;
+  return entry;
+}
+
+function insertImageSafe_(body, imgUrl, imgCache) {
   try {
-    const fetchUrl = normalizeImageUrlForDocs_(imgUrl);
-    const resp = UrlFetchApp.fetch(fetchUrl, { muteHttpExceptions: true });
-    if (resp.getResponseCode() !== 200) return false;
-    const blob = resp.getBlob();
-    const ct = String(blob.getContentType() || '').toLowerCase();
+    const fetched = fetchImageBlobCached_(imgUrl, imgCache);
+    if (!fetched) return false;
+    const ct = fetched.contentType;
     if (ct && !/^image\/(png|jpeg|jpg|gif)\b/.test(ct)) {
       return false;
     }
-    const img = body.appendImage(blob);
+    const img = body.appendImage(fetched.blob);
     const w = img.getWidth();
     const h = img.getHeight();
     if (w > CONFIG.MAX_IMAGE_WIDTH_PX) {
@@ -906,9 +923,9 @@ function errorResponse_(msg) {
 }
 
 function normalizeOutputMode_(raw) {
-  const v = String(raw || 'both').toLowerCase().trim();
+  const v = String(raw || 'markdown').toLowerCase().trim();
   if (v === 'gdoc' || v === 'markdown' || v === 'both') return v;
-  return 'both';
+  return 'markdown';
 }
 
 function normalizeMdImageMode_(raw) {
