@@ -66,7 +66,7 @@ google-private-cloud-skill/
 ├── references/
 │   └── guardrails.md         # 踩坑对照表 + 配套手机端 3 张极简短卡
 └── extras/
-    └── ios-clipper/          # 【极客彩蛋 v1.2】免费 Google Apps Script + 5 步 iPhone 快捷指令，刷 X 点分享 0 弹窗一键存为原生 Google 文档 / 通用 Markdown / 双存（支持 Obsidian 离线图片备份与 Notion 一键导入）
+    └── ios-clipper/          # 【极客彩蛋 v1.3】零改代码自动生口令 + 4 积木 iPhone 快捷指令，刷 X 点分享 0 弹窗一键存为原生 Google 文档 / 通用 Markdown / 双存（兼容 Obsidian 与 Notion）
 ```
 
 ## 开源协议

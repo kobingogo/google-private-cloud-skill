@@ -1,5 +1,5 @@
 /**
- * Google AI Pro 私有云 · iOS 快捷指令一键剪藏器 v1.2（三模式：Google 文档 / Markdown / 双存）
+ * Google AI Pro 私有云 · iOS 快捷指令一键剪藏器 v1.3（零改代码自动生口令 + 三模式：Google 文档 / Markdown / 双存）
  * 支持：
  *   1. X 长文（X Articles）与普通推文：通过免登录 api.fxtwitter.com 提取完整标题、段落、列表、代码块、引用推文、封面与配图
  *   2. 普通公开博客 / 资讯网页：通过 r.jina.ai 提取去边栏纯净正文
@@ -8,17 +8,16 @@
  *      - 'markdown' ：生成带标准 YAML 头的 .md 文件（Obsidian / Notion / Claude Code / tobi/qmd 直吃）
  *      - 'both'     ：一次分享同时保存原生 Google 文档 + markdown/ 子目录同名 .md（全平台通吃）
  *
- * 安全说明：
- *   - 脚本执行与文档落盘均在你的 Google 账号内完成，但公开内容解析会经由第三方 api.fxtwitter.com / r.jina.ai 抓取。
- *   - 严禁剪藏企业内网链接、私有文档链接或带鉴权参数（?token= / ?sig=）的链接（代码内置私网、@ 认证与敏感参数拦截）。
- *
- * 部署路径：https://script.google.com → 新建项目 → 粘贴本文件 → 修改下方 SECRET_TOKEN → 部署为「Web 应用」
- *   - 执行身份：我（Me）
- *   - 谁可以访问：所有人（Anyone，doPost 入口已强校验 SECRET_TOKEN）
+ * 极简部署（无需改代码）：
+ *   1. 制作副本或新建项目粘贴本文件 → 顶部函数下拉栏选 `initClipper` 点「运行」
+ *      （自动生成 32 位随机口令存入 ScriptProperties + 自动建目录 + 跑通真机冒烟测试）
+ *   2. 从底部执行日志复制生成的随机口令
+ *   3. 点右上角「部署 → 新建部署 → Web 应用」（执行身份：我；谁可以访问：所有人），复制 /exec 网址填进 iPhone 快捷指令即可
  */
 
 const CONFIG = {
-  // 【必填】改成你自己生成的 32 位随机口令（例如终端运行 openssl rand -hex 16），iOS 快捷指令里填同一串
+  // 【免手改】保持默认即可，点一次顶部 `initClipper` 会自动生成 32 位随机口令并安全存入 ScriptProperties；
+  // 若习惯硬编码口令，也可直接把下方改成你自己的 32 位随机串（优先生效）
   SECRET_TOKEN: 'CHANGE_ME_TO_A_LONG_RANDOM_TOKEN',
 
   // 【核心开关 1】输出模式：'gdoc' | 'markdown' | 'both'（默认 'both'：Google 文档与通用 Markdown 全都有）
@@ -37,6 +36,8 @@ const CONFIG = {
   TARGET_FOLDER_ID: '',
   PARENT_FOLDER_NAME: '00_AI_工作台',
   TARGET_FOLDER_NAME: '02_个人知识池',
+  // 若云盘尚未建好 00_AI_工作台/02_个人知识池，自动创建（独立使用剪藏器也能开箱即用）
+  AUTO_CREATE_FOLDER: true,
 
   // 命名日期时区（默认北京时间，避免新脚本默认 UTC/美区时区导致月初日期偏移）
   TIMEZONE: 'Asia/Shanghai',
@@ -57,6 +58,54 @@ const CONFIG = {
   MAX_TEXT_CHARS: 80000,
 };
 
+const TOKEN_PROP_KEY_ = 'CLIPPER_SECRET_TOKEN';
+
+/**
+ * 【推荐首次一键初始化】在顶部函数下拉栏选 `initClipper` 点「运行」：
+ *   1. 自动生成 32 位高熵随机口令并存入 ScriptProperties（重复运行不会覆盖旧口令，防手机失联）
+ *   2. 自动定位或创建 00_AI_工作台/02_个人知识池
+ *   3. 跑一次真机 X 长文冒烟测试，并在日志里清晰打印你的口令与测试结果
+ */
+function initClipper() {
+  let token = getEffectiveSecretToken_();
+  let newlyGenerated = false;
+  if (!token) {
+    token = Utilities.getUuid().replace(/-/g, '');
+    PropertiesService.getScriptProperties().setProperty(TOKEN_PROP_KEY_, token);
+    newlyGenerated = true;
+  }
+
+  const outputMode = normalizeOutputMode_(CONFIG.OUTPUT_MODE);
+  const mdImageMode = normalizeMdImageMode_(CONFIG.MD_IMAGE_MODE);
+  const sampleUrl = 'https://x.com/KobinFlow/status/2130100156163113416';
+  const res = clipUrlToDrive_(sampleUrl, '来自 initClipper 初始化冒烟测试', outputMode, mdImageMode);
+
+  const lines = [
+    '',
+    '================ 初始化成功（直接复制下方口令） ================',
+    '你的专属口令 (token): ' + token + (newlyGenerated ? '  [本次新生成]' : '  [沿用已有口令]'),
+    '当前输出模式 (mode): ' + outputMode + ' | Markdown 配图: ' + mdImageMode,
+    '冒烟测试结果: ' + res.notifyTitle + ' — ' + res.notifyBody,
+  ];
+  if (res.docUrl) lines.push('  - 原生 Google 文档: ' + res.docUrl);
+  if (res.mdUrl) lines.push('  - 通用 Markdown: ' + res.mdUrl);
+  lines.push('下一步：点右上角「部署 → 新建部署 → Web 应用 → 谁可以访问选『所有人』」，');
+  lines.push('把生成的 /exec 网址和上方口令填进 iPhone 快捷指令即可！');
+  lines.push('================================================================');
+  Logger.log(lines.join('\n'));
+  return { token: token, smokeTest: res };
+}
+
+/**
+ * 如怀疑口令泄露，可在顶部选 `resetSecretToken` 点运行强制轮换新口令（轮换后记得同步更新手机快捷指令）
+ */
+function resetSecretToken() {
+  const newToken = Utilities.getUuid().replace(/-/g, '');
+  PropertiesService.getScriptProperties().setProperty(TOKEN_PROP_KEY_, newToken);
+  Logger.log('已重置专属口令 (token): ' + newToken);
+  return newToken;
+}
+
 /**
  * 浏览器直接打开 Web App 链接时用于探活（仅返回最小状态，不暴露额外指纹）
  */
@@ -71,21 +120,19 @@ function doGet() {
  */
 function doPost(e) {
   try {
-    if (!CONFIG.SECRET_TOKEN || CONFIG.SECRET_TOKEN === 'CHANGE_ME_TO_A_LONG_RANDOM_TOKEN') {
-      return jsonResponse({
-        ok: false,
-        error: '请先在 Code.gs 顶部修改默认 SECRET_TOKEN，并发布为「新版本」',
-      });
+    const expectedToken = getEffectiveSecretToken_();
+    if (!expectedToken) {
+      return errorResponse_('尚未初始化口令：请先在 Apps Script 顶部选 initClipper 点一次「运行」');
     }
 
     const payload = parseRequestPayload_(e);
-    if (!payload.token || payload.token !== CONFIG.SECRET_TOKEN) {
-      return jsonResponse({ ok: false, error: '口令校验失败（token mismatch）' });
+    if (!payload.token || payload.token !== expectedToken) {
+      return errorResponse_('口令校验失败（token mismatch）');
     }
 
     const rawUrl = extractFirstUrl_(payload.url);
     if (!rawUrl) {
-      return jsonResponse({ ok: false, error: '未识别到有效链接（url 为空）' });
+      return errorResponse_('未识别到有效链接（url 为空）');
     }
 
     const resolvedUrl = expandShortUrlIfNeeded_(rawUrl);
@@ -97,15 +144,12 @@ function doPost(e) {
     const result = clipUrlToDrive_(resolvedUrl, payload.note || '', outputMode, mdImageMode);
     return jsonResponse(result);
   } catch (err) {
-    return jsonResponse({
-      ok: false,
-      error: err && err.message ? err.message : String(err),
-    });
+    return errorResponse_(err && err.message ? err.message : String(err));
   }
 }
 
 /**
- * 桌面端一键冒烟测试（在 Apps Script 编辑器顶部选中此函数点「运行」即可先验通，无需先配手机）
+ * 桌面端冒烟测试入口（保留兼容，可直接运行或改用 initClipper）
  */
 function testWithSampleXArticle() {
   const sampleUrl = 'https://x.com/KobinFlow/status/2130100156163113416';
@@ -147,11 +191,17 @@ function clipUrlToDrive_(url, userNote, outputMode, mdImageMode) {
   const bothSkipped =
     (gdocRes ? gdocRes.skipped : true) && (mdRes ? mdRes.skipped : true);
 
+  const notifyTitle = bothSkipped
+    ? 'ℹ️ 已存在（跳过重复保存）'
+    : '✅ 已静默存入 ' + targetFolder.getName();
+
   return {
     ok: true,
     mode: bothSkipped ? 'duplicate_skipped' : parsed.kind,
     outputMode: outputMode,
     title: primaryTitle,
+    notifyTitle: notifyTitle,
+    notifyBody: primaryTitle,
     folder: targetFolder.getName(),
     docUrl: gdocRes ? gdocRes.url : '',
     mdUrl: mdRes ? mdRes.url : '',
@@ -816,18 +866,43 @@ function resolveTargetFolder_() {
   if (CONFIG.TARGET_FOLDER_ID) {
     return DriveApp.getFolderById(CONFIG.TARGET_FOLDER_ID);
   }
-  const parents = DriveApp.getRootFolder().getFoldersByName(CONFIG.PARENT_FOLDER_NAME);
-  if (!parents.hasNext()) {
+  const root = DriveApp.getRootFolder();
+  const parents = root.getFoldersByName(CONFIG.PARENT_FOLDER_NAME);
+  let workbench;
+  if (parents.hasNext()) {
+    workbench = parents.next();
+  } else if (CONFIG.AUTO_CREATE_FOLDER) {
+    workbench = root.createFolder(CONFIG.PARENT_FOLDER_NAME);
+  } else {
     throw new Error(
       '云盘根目录找不到文件夹：' + CONFIG.PARENT_FOLDER_NAME + '，请先运行初始化或在 CONFIG.TARGET_FOLDER_ID 填入目标文件夹 ID'
     );
   }
-  const workbench = parents.next();
   const targets = workbench.getFoldersByName(CONFIG.TARGET_FOLDER_NAME);
-  if (!targets.hasNext()) {
-    throw new Error('在 ' + CONFIG.PARENT_FOLDER_NAME + ' 下找不到子目录：' + CONFIG.TARGET_FOLDER_NAME);
+  if (targets.hasNext()) {
+    return targets.next();
   }
-  return targets.next();
+  if (CONFIG.AUTO_CREATE_FOLDER) {
+    return workbench.createFolder(CONFIG.TARGET_FOLDER_NAME);
+  }
+  throw new Error('在 ' + CONFIG.PARENT_FOLDER_NAME + ' 下找不到子目录：' + CONFIG.TARGET_FOLDER_NAME);
+}
+
+function getEffectiveSecretToken_() {
+  if (CONFIG.SECRET_TOKEN && CONFIG.SECRET_TOKEN !== 'CHANGE_ME_TO_A_LONG_RANDOM_TOKEN') {
+    return String(CONFIG.SECRET_TOKEN).trim();
+  }
+  const saved = PropertiesService.getScriptProperties().getProperty(TOKEN_PROP_KEY_);
+  return saved ? String(saved).trim() : '';
+}
+
+function errorResponse_(msg) {
+  return jsonResponse({
+    ok: false,
+    error: msg,
+    notifyTitle: '❌ 剪藏失败（未保存）',
+    notifyBody: msg,
+  });
 }
 
 function normalizeOutputMode_(raw) {
