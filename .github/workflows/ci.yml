@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run iOS Clipper regression tests
+        run: node --test tests/ios_clipper.test.mjs
+
+      - name: Verify SKILL.md structure & version metadata
+        run: |
+          test -f SKILL.md
+          test -f references/guardrails.md
+          grep -q "^name: google-private-cloud$" SKILL.md
+          grep -q "^version: " SKILL.md
+
+      - name: Privacy / Secret leak guard
+        run: |
+          if grep -rnE "script\.google\.com/macros/s/[A-Za-z0-9_-]{20}|AIza[0-9A-Za-z_-]{35}|ghp_[0-9A-Za-z]{36}" . --exclude-dir=.git --exclude-dir=tests; then
+            echo "ERROR: Potential secret or personal deployment URL detected!"
+            exit 1
+          fi
+          echo "HYGIENE_PASS"

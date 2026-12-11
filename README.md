@@ -1,5 +1,9 @@
 # Google AI Pro · 24 小时一人 AI 生产引擎 Skill (`google-private-cloud`)
 
+[![CI](https://github.com/kobingogo/google-private-cloud-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/kobingogo/google-private-cloud-skill/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](./LICENSE)
+[![Version](https://img.shields.io/badge/version-v1.3.1-blue.svg)](./CHANGELOG.md)
+
 只靠一张 **Google AI Pro** 订阅（5TB 开放底盘 + Antigravity 桌面 Agent + Gemini Notebook / Live / Scheduled Actions），不写代码、不买额外笔记与同步软件，跑通一套 **「自动选题雷达 → 研报播客消化 → 散步观点碰撞 → 10 分钟出带出处长文/视频脚本 → 视觉化一鱼多吃 → 周日复盘进化」** 的 24 小时一人 AI 生产引擎。
 
 装完本 Skill 后，日常只需发 **3 句大白话**（外加 1 句选配保洁口令），全部防翻车工程护栏都在后台静默兜底。
@@ -61,12 +65,17 @@
 
 ```text
 google-private-cloud-skill/
-├── SKILL.md                  # 5 条工作流 + 7 道防翻车门禁（Agent 读取入口）
+├── SKILL.md                  # 5 条工作流 + 7 道防翻车门禁（v1.3.1，Agent 读取入口）
+├── CHANGELOG.md              # 版本迭代记录
 ├── LICENSE                   # MIT 开源协议
 ├── references/
-│   └── guardrails.md         # 踩坑对照表 + 配套手机端 3 张极简短卡
-└── extras/
-    └── ios-clipper/          # 【极客彩蛋 v1.3】零改代码自动生口令 + 4 积木 iPhone 快捷指令，刷 X 点分享 0 弹窗一键存为原生 Google 文档 / 通用 Markdown / 双存（兼容 Obsidian 与 Notion）
+│   └── guardrails.md         # 踩坑对照表 + 配套 3 张复制即用短卡
+├── extras/
+│   └── ios-clipper/          # 【极客彩蛋 v1.3.1】并发锁 + 主键去重 + 并发拉图 + 4 积木 iPhone 快捷指令，三模式落盘
+├── tests/
+│   └── ios_clipper.test.mjs  # 零依赖 Node 回归测试套件（覆盖并发锁、主键去重、SSRF 与解析边界）
+└── .github/workflows/
+    └── ci.yml                # GitHub Actions 自动化回归与隐私守卫流水线
 ```
 
 ## 开源协议

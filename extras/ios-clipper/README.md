@@ -1,9 +1,9 @@
-# iOS 快捷指令一键剪藏器 v1.3（零改代码自动生口令 · 4 积木 · Google 文档 / Markdown 双存）
+# iOS 快捷指令一键剪藏器 v1.3.1（零改代码 · 并发锁 + 主键去重 + 并发拉图 + 三模式）
 
 本目录提供一套经过实测的 **iPhone 移动端收口方案**，直接绕开 X 网页 `⌘P` 丢图/带边栏、手拖粘乱格式，以及 iOS「文件」App 沙盒无法静默写入 Google Drive 子目录的限制。
 
-**v1.3 核心升级：零改代码部署 + 4 积木极简快捷指令 + 一源三模式**
-基于你 Google 账号免费自带的 **Google Apps Script**（[Code.gs](./Code.gs)），在 X App / Safari 点一下分享 **0 弹窗自动落盘**，顶部 1 行 `OUTPUT_MODE` 自由切换：
+**v1.3.1 核心升级：零改代码部署 + 4 积木极简快捷指令 + 生产级并发与安全护栏**
+基于你 Google 账号免费自带的 **Google Apps Script**（[Code.gs](./Code.gs)），内置 `LockService` 并发锁、`x:<statusId>` / URL 哈希跨月主键去重、`UrlFetchApp.fetchAll()` 并发拉图（大幅压低 iOS 超时重试）、全链路 SSRF 防护（含图床链接、Tailscale `100.64.0.0/10`、IPv6 私网与 `#fragment` 敏感参数拦截），以及顶部 1 行 `OUTPUT_MODE` 自由切换：
 
 | `OUTPUT_MODE` 档位 | 生成产物 | 最适合谁 |
 | :--- | :--- | :--- |
@@ -37,7 +37,7 @@
 ### 第 3 步：发布为 Web 应用
 1. 点右上角蓝色按钮「部署」→「新建部署」。
 2. 左上角齿轮选类型「Web 应用」：
-   - 说明：`iOS Clipper v1.3`
+   - 说明：`iOS Clipper v1.3.1`
    - 执行身份：**我（Me）**
    - 谁可以访问：**所有人（Anyone）**（`doPost` 入口强校验你专属的 32 位随机口令，没口令直接拒绝）
 3. 点「部署」，复制生成的 **`Web 应用网址`**（务必确认以 `/exec` 结尾，形如 `https://script.google.com/macros/s/AKfycb.../exec`）。
@@ -95,9 +95,9 @@ curl -sL "https://script.google.com/macros/s/你的部署ID/exec" \
 ## 四、各平台怎么消费落盘文件？
 
 - **Google AI Pro / Gemini Notebook**：在云端硬盘直接勾选 `02_个人知识池/` 里的原生 Google 文档听播客、出幻灯片，或在 Gemini App 输入 `@Google 云端硬盘` 直读。
-- **Antigravity / Claude Code / `tobi/qmd`**：通过 Google Drive 桌面流式盘毫秒级直读 `02_个人知识池/markdown/*.md`，零云端插件消耗。
-- **Obsidian**：将 Google Drive 桌面流式盘里的 `markdown/` 文件夹设为 Vault 或软链到现有 Vault（建议把 `MD_IMAGE_MODE` 设为 `'drive_assets'` 实现永久离线看图）。
-- **Notion / 飞书 / Logseq**：在 `MD_IMAGE_MODE: 'remote_url'` 模式下，直接把 `.md` 拖进 Notion「导入 → Markdown」，封面、配图、标题与代码块自动还原。
+- **Antigravity / Claude Code / `tobi/qmd`**：通过 Google Drive 桌面流式盘毫秒级直读 `.md`（默认 `'markdown'` 模式直接落在 `02_个人知识池/*.md`；`'both'` 模式落在 `02_个人知识池/markdown/*.md`），零云端插件消耗。
+- **Obsidian**：将 Google Drive 桌面流式盘里的 `02_个人知识池/`（或 `'both'` 模式下的 `markdown/` 子目录）设为 Vault 或软链到现有 Vault（建议把 `MD_IMAGE_MODE` 设为 `'drive_assets'`，自动生成无空格 ASCII+哈希目录 `./assets/<slug-hash>/` 实现永久离线看图）。
+- **Notion / 飞书 / Logseq**：在 `MD_IMAGE_MODE: 'remote_url'` 模式下，直接把单个 `.md` 拖进 Notion「导入 → Markdown」，封面、配图、标题与带语言标识的代码块自动还原（注意：若使用 `'drive_assets'` 离线图模式，导入 Notion 时需把 `.md` 与 `assets/` 一并打包为 `.zip` 导入）。
 
 ---
 
