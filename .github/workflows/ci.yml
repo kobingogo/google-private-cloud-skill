@@ -25,6 +25,7 @@ jobs:
         run: |
           test -f SKILL.md
           test -f references/guardrails.md
+          test -f references/video-script-guide.md
           grep -q "^name: google-private-cloud$" SKILL.md
           grep -q "^version: " SKILL.md
 

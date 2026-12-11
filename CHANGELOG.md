@@ -4,6 +4,12 @@ All notable changes to `google-private-cloud-skill` are documented here.
 
 ## [1.3.1] - 2026-12-11
 
+### Video Script Mode Upgrade (`SKILL.md` + `references/video-script-guide.md`)
+- Extracted dedicated progressive-disclosure video script blueprint (`references/video-script-guide.md`) without bloating core `SKILL.md`.
+- Added automatic duration & pacing word-count control (240–270 Chinese chars/min: default 90s vertical short ~360 chars with 5–8s visual beats, or 3–6 min landscape deep-dive with 45–60s re-hooks).
+- Upgraded output to 3 production-ready blocks: dual 0–3s visual+spoken hooks, clean teleprompter-ready spoken script (`<=18` chars/sentence, timecoded, zero bracket clutter), and A-Roll / B-Roll / on-screen typography shot table with source citations (`[file · quote]`) ready for ChatCut / Editroom.
+- Added 4th pre-delivery self-audit gate verifying spoken fluency, zero-fluff first 3 seconds, and exact word-count-to-duration pacing.
+
 ### Security & Reliability (`extras/ios-clipper/Code.gs`)
 - Added `LockService.getScriptLock()` in `doPost` to eliminate concurrent duplicate folder/file creation on iOS Shortcuts retries.
 - Added primary-key deduplication (`x:<statusId>` and normalized URL hash persisted in `ScriptProperties`, with live non-trashed Drive verification) so re-clipping across months or after title edits never creates duplicates.
