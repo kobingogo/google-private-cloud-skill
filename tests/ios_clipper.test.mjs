@@ -161,7 +161,11 @@ function createMockGasEnv(options = {}) {
         const y = d.getUTCFullYear();
         const m = String(d.getUTCMonth() + 1).padStart(2, '0');
         const day = String(d.getUTCDate()).padStart(2, '0');
-        return fmt === 'yyyy-MM' ? `${y}-${m}` : `${y}-${m}-${day}`;
+        const hh = String(d.getUTCHours()).padStart(2, '0');
+        const mm = String(d.getUTCMinutes()).padStart(2, '0');
+        if (fmt === 'yyyy-MM') return `${y}-${m}`;
+        if (fmt === 'yyyy-MM-dd HH:mm') return `${y}-${m}-${day} ${hh}:${mm}`;
+        return `${y}-${m}-${day}`;
       },
       sleep: () => {},
     },
@@ -870,4 +874,403 @@ test('16. Hardened SSRF (trailing dot, decimal/short IP, expanded IPv6) + t.co H
   assert.equal(r.mode, 'inbox_queued');
   const inbox = [...env.filesById.values()].find((f) => f.name === '_inbox_urls.md');
   assert.ok(inbox.content.includes('[知乎]'));
+});
+
+test('17. Public webpage dual-engine failover: defuddle.md -> r.jina.ai -> _inbox_urls.md (429/5xx/empty/HTML)', () => {
+  // 1) Primary defuddle.md happy path (YAML frontmatter, author, deduped leading H1, Bearer key)
+  const defuddleEnv = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fixedDate: '2026-12-11T08:30:00Z',
+    fetchHandler: (url, opts, { makeResponse }) => {
+      if (url === 'https://defuddle.md/https://example.com/post-1') {
+        assert.equal(opts.headers.Authorization, 'Bearer df_demo_key');
+        return makeResponse(
+          200,
+          [
+            '---',
+            'title: "File Over App: Open Streams"',
+            'author: Steph Ango',
+            '---',
+            '',
+            '# File Over App: Open Streams',
+            '',
+            'Plain text files outlive apps.',
+          ].join('\n')
+        );
+      }
+      throw new Error('Should NOT hit backup jina when defuddle succeeds: ' + url);
+    },
+  });
+  vm.runInContext('CONFIG.DEFUDDLE_API_KEY = "df_demo_key";', defuddleEnv.sandbox);
+
+  const rDefuddle = defuddleEnv.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://example.com/post-1' }) } })
+    .json();
+  assert.equal(rDefuddle.ok, true);
+  assert.equal(rDefuddle.mode, 'webpage');
+  assert.equal(rDefuddle.parser, 'defuddle');
+  const mdDef = [...defuddleEnv.filesById.values()].find((f) => f.name.endsWith('.md'));
+  assert.ok(mdDef.content.includes('author: "Steph Ango"'));
+  assert.ok(mdDef.content.includes('Plain text files outlive apps.'));
+  // Duplicate leading H1 stripped (appears only once as top-level title)
+  assert.equal(mdDef.content.split('# File Over App: Open Streams').length - 1, 1);
+
+  // 2) Failover scenarios: defuddle 429, 502, empty frontmatter-only body, and Cloudflare HTML page -> auto switch to r.jina.ai
+  const failoverCases = [
+    { slug: 'case-429', defResp: (m) => m(429, 'Rate limit exceeded') },
+    { slug: 'case-502', defResp: (m) => m(502, 'Bad gateway') },
+    { slug: 'case-empty', defResp: (m) => m(200, '---\ntitle: Empty Only\n---\n   ') },
+    { slug: 'case-html', defResp: (m) => m(200, '<!DOCTYPE html><html><body>Just a moment...</body></html>') },
+  ];
+
+  for (const fc of failoverCases) {
+    let defHits = 0;
+    const fEnv = createMockGasEnv({
+      initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+      fetchHandler: (url, _o, { makeResponse }) => {
+        if (url.startsWith('https://defuddle.md/')) {
+          defHits++;
+          return fc.defResp(makeResponse);
+        }
+        if (url.startsWith('https://r.jina.ai/')) {
+          return makeResponse(200, `Title: Backup ${fc.slug}\nMarkdown Content:\nRecovered via Jina.`);
+        }
+        return makeResponse(404);
+      },
+    });
+    const res = fEnv.sandbox
+      .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', url: `https://example.com/${fc.slug}` }) } })
+      .json();
+    assert.equal(res.ok, true, `Failover should succeed for ${fc.slug}`);
+    assert.equal(res.mode, 'webpage');
+    assert.equal(res.parser, 'jina');
+    if (fc.slug === 'case-429') {
+      assert.equal(defHits, 1, '429 must fail over immediately without wasting sleep retries');
+    }
+  }
+
+  // 3) Both defuddle.md and r.jina.ai fail (network throw + empty body) -> graceful fallback to _inbox_urls.md (never lose URL)
+  const bothFailEnv = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url, _o, { makeResponse }) => {
+      if (url.startsWith('https://defuddle.md/')) throw new Error('defuddle socket timeout');
+      if (url.startsWith('https://r.jina.ai/')) return makeResponse(200, 'Title: Blocked\nMarkdown Content:\n   ');
+      return makeResponse(500);
+    },
+  });
+  const rFallback = bothFailEnv.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          url: 'https://example.com/hard-paywall',
+          note: '值得精读',
+        }),
+      },
+    })
+    .json();
+  assert.equal(rFallback.ok, true);
+  assert.equal(rFallback.mode, 'inbox_queued');
+  assert.match(rFallback.notifyTitle, /待抓队列/);
+  const inbox = [...bothFailEnv.filesById.values()].find((f) => f.name === '_inbox_urls.md');
+  assert.ok(inbox && inbox.content.includes('[公开网页·待补抓]'));
+  assert.ok(inbox.content.includes('https://example.com/hard-paywall'));
+  assert.ok(inbox.content.includes('值得精读'));
+});
+
+test('18. X dual-engine failover: api.fxtwitter.com -> api.vxtwitter.com -> _inbox_urls.md with SSRF & fetchAll preserved', () => {
+  // 1) fxtwitter 503 -> vxtwitter succeeds with text, media_extended (safe + private IP blocked), video, and quoted tweet
+  const vxEnv = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url, _o, { makeResponse, makeBlob }) => {
+      if (url.includes('api.fxtwitter.com')) return makeResponse(503, 'Service unavailable');
+      if (url.includes('api.vxtwitter.com/KobinFlow/status/333444555')) {
+        return makeResponse(200, {
+          tweetID: '333444555',
+          user_name: 'Kobin',
+          user_screen_name: 'KobinFlow',
+          text: '第一段容灾测试正文。\n\n第二段验证图文与引用。',
+          media_extended: [
+            { type: 'image', url: 'https://pbs.twimg.com/media/vx_ok_1.jpg', altText: '架构图' },
+            { type: 'image', url: 'http://100.64.9.9/private_leak.png', altText: '私网图' },
+            {
+              type: 'video',
+              url: 'https://video.twimg.com/ext_tw_video/demo.mp4',
+              thumbnail_url: 'https://pbs.twimg.com/ext_tw_video_thumb/demo.jpg',
+            },
+          ],
+          qrt: {
+            user_screen_name: 'kepano',
+            text: 'File over app is a philosophy.',
+          },
+        });
+      }
+      return makeResponse(200, '', {}, makeBlob(2048, 'image/jpeg'));
+    },
+  });
+
+  const rVx = vxEnv.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          url: 'https://x.com/KobinFlow/status/333444555',
+          mode: 'markdown',
+          imageMode: 'drive_assets',
+        }),
+      },
+    })
+    .json();
+  assert.equal(rVx.ok, true);
+  assert.equal(rVx.mode, 'x_tweet');
+  assert.equal(rVx.parser, 'vxtwitter');
+  assert.equal(rVx.assetsSaved, 2, 'Safe photo + video thumb saved; private Tailscale IP image blocked');
+  assert.equal(vxEnv.fetchAllCalls.length, 1, 'vxtwitter images still batch-fetched via fetchAll');
+  assert.ok(!vxEnv.fetchAllCalls[0].some((u) => u.includes('100.64.9.9')), 'Private IP image must never be fetched');
+
+  const mdFile = [...vxEnv.filesById.values()].find((f) => f.name.endsWith('.md'));
+  assert.ok(mdFile.content.includes('第一段容灾测试正文。'));
+  assert.ok(mdFile.content.includes('引用 @kepano'));
+  assert.ok(mdFile.content.includes('https://video.twimg.com/ext_tw_video/demo.mp4'));
+
+  // Re-clip same tweet -> primary-key dedupe via x:333444555 skips duplicate
+  const rVxDup = vxEnv.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://twitter.com/KobinFlow/status/333444555' }) } })
+    .json();
+  assert.equal(rVxDup.ok, true);
+  assert.equal(rVxDup.mode, 'duplicate_skipped');
+
+  // 2) Both fxtwitter (429) and vxtwitter (network throw) fail -> gracefully enters _inbox_urls.md
+  const bothXFailEnv = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url, _o, { makeResponse }) => {
+      if (url.includes('api.fxtwitter.com')) return makeResponse(429, 'Too many requests');
+      if (url.includes('api.vxtwitter.com')) throw new Error('vxtwitter connection reset');
+      return makeResponse(404);
+    },
+  });
+  const rXFallback = bothXFailEnv.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://x.com/KobinFlow/status/666777888' }) } })
+    .json();
+  assert.equal(rXFallback.ok, true);
+  assert.equal(rXFallback.mode, 'inbox_queued');
+  const inbox = [...bothXFailEnv.filesById.values()].find((f) => f.name === '_inbox_urls.md');
+  assert.ok(inbox && inbox.content.includes('[X·待补抓]'));
+  assert.ok(inbox.content.includes('https://x.com/KobinFlow/status/666777888'));
+
+  // Repeating the failed X URL while pending in inbox -> exact inbox dedupe
+  const rXFallbackDup = bothXFailEnv.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://x.com/KobinFlow/status/666777888' }) } })
+    .json();
+  assert.equal(rXFallbackDup.ok, true);
+  assert.equal(rXFallbackDup.mode, 'inbox_duplicate_skipped');
+});
+
+test('19. Explicit mode="memo" appends timestamped thoughts to 03_思考与成品库/YYYY-MM-灵感速记.md with zero network calls', () => {
+  let fixedNow = '2026-12-11T14:15:00Z';
+  const env = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url) => {
+      throw new Error('Memo mode must NEVER trigger outbound HTTP requests: ' + url);
+    },
+  });
+  env.sandbox.Utilities.formatDate = (_d, _tz, fmt) => {
+    if (fmt === 'yyyy-MM') return fixedNow.slice(0, 7);
+    if (fmt === 'yyyy-MM-dd HH:mm') return fixedNow.slice(0, 10) + ' ' + fixedNow.slice(11, 16);
+    return fixedNow.slice(0, 10);
+  };
+
+  // First memo (explicit mode="memo", even containing URL & private IP string -> stays purely local text!)
+  const r1 = env.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          mode: 'memo',
+          text: '散步闪念：参考 https://example.com/x 和 192.168.1.1，个人知识库核心是开放文件流。',
+          tags: ['观点', '#AI工作流'],
+          note: '晚间散步语音',
+        }),
+      },
+    })
+    .json();
+
+  assert.equal(r1.ok, true);
+  assert.equal(r1.mode, 'memo_saved');
+  assert.equal(r1.outputMode, 'memo');
+  assert.equal(r1.folder, '03_思考与成品库');
+  assert.equal(r1.fileName, '2026-12-灵感速记.md');
+  assert.equal(r1.notifyTitle, '💡 灵感已存入 03_思考与成品库');
+  assert.ok(r1.notifyBody.includes('2026-12-灵感速记.md'));
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(env.getLockReleased(), 1);
+
+  // Exact same-minute retry -> idempotent dedupe (no duplicate entry)
+  const r1Retry = env.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          mode: 'memo',
+          text: '散步闪念：参考 https://example.com/x 和 192.168.1.1，个人知识库核心是开放文件流。',
+          tags: ['观点', '#AI工作流'],
+          note: '晚间散步语音',
+        }),
+      },
+    })
+    .json();
+  assert.equal(r1Retry.ok, true);
+  assert.equal(r1Retry.mode, 'memo_duplicate_skipped');
+
+  // Different memo within the SAME minute -> MUST append cleanly
+  const r2 = env.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          mode: 'memo',
+          text: '第二条闪念：周末视频开场直接上 60 秒真实演示。',
+        }),
+      },
+    })
+    .json();
+  assert.equal(r2.ok, true);
+  assert.equal(r2.mode, 'memo_saved');
+
+  // Same text in NEXT minute -> allowed
+  fixedNow = '2026-12-11T14:16:00Z';
+  const r3 = env.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          mode: 'memo',
+          text: '第二条闪念：周末视频开场直接上 60 秒真实演示。',
+        }),
+      },
+    })
+    .json();
+  assert.equal(r3.ok, true);
+  assert.equal(r3.mode, 'memo_saved');
+
+  // Verify folder hierarchy: My Drive / 00_AI_工作台 / 03_思考与成品库 / 2026-12-灵感速记.md
+  const workbench = env.rootFolder.folders.find((f) => f.name === '00_AI_工作台');
+  assert.ok(workbench);
+  const thoughtDir = workbench.folders.find((f) => f.name === '03_思考与成品库');
+  assert.ok(thoughtDir);
+  assert.equal(thoughtDir.files.length, 1, 'Should reuse single monthly memo file');
+  const memoFile = thoughtDir.files[0];
+  assert.equal(memoFile.name, '2026-12-灵感速记.md');
+  assert.ok(memoFile.content.includes('kind: "memo"'));
+  assert.ok(memoFile.content.includes('### 2026-12-11 14:15 · #观点 #AI工作流'));
+  assert.ok(memoFile.content.includes('> 备注：晚间散步语音'));
+  assert.ok(memoFile.content.includes('### 2026-12-11 14:16'));
+  assert.equal(memoFile.content.split('散步闪念：参考').length - 1, 1, 'Duplicate retry must not append twice');
+  assert.equal(env.getLockReleased(), 4);
+});
+
+test('20. Implicit plain-text memo routing, validation guards, LockService busy check, and truncation', () => {
+  const env = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fixedDate: '2026-12-11T09:05:00Z',
+    fetchHandler: (url) => {
+      throw new Error('Implicit plain-text memo must not fetch URLs: ' + url);
+    },
+  });
+
+  // Plain text passed in `url` field (e.g. sharing selected text via existing 4-block shortcut) -> auto routes to memo
+  const rUrlText = env.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          url: '纯文本闪念：手机随手记进 03_思考与成品库，直接替代 flomo。',
+        }),
+      },
+    })
+    .json();
+  assert.equal(rUrlText.ok, true);
+  assert.equal(rUrlText.mode, 'memo_saved');
+  assert.equal(rUrlText.folder, '03_思考与成品库');
+
+  // Plain text passed in `text` field with no `mode` and no `url` -> auto routes to memo
+  const rTextOnly = env.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          text: '另一条纯 text 闪念，支持超长自动截断测试。' + '字'.repeat(120),
+        }),
+      },
+    })
+    .json();
+  assert.equal(rTextOnly.ok, true);
+  assert.equal(rTextOnly.mode, 'memo_saved');
+
+  // Empty payload -> clear error
+  const rEmpty = env.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', url: '   ', text: '' }) } })
+    .json();
+  assert.equal(rEmpty.ok, false);
+  assert.match(rEmpty.error, /未识别到有效链接或灵感内容/);
+
+  // Explicit mode="memo" with blank text -> clear error
+  const rBlankMemo = env.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', mode: 'memo', text: '   ' }) } })
+    .json();
+  assert.equal(rBlankMemo.ok, false);
+  assert.match(rBlankMemo.error, /灵感速记内容为空/);
+
+  // Explicit mode="inbox" with plain text (no URL) -> must NOT silently write to memo, rejects cleanly
+  const rBadInbox = env.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', mode: 'inbox', url: '没有链接的文本' }) } })
+    .json();
+  assert.equal(rBadInbox.ok, false);
+  assert.match(rBadInbox.error, /未识别到有效链接/);
+
+  // LockService busy rejects memo safely
+  const busyMemoEnv = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    lockBusy: true,
+  });
+  const rBusy = busyMemoEnv.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', mode: 'memo', text: '并发测试' }) } })
+    .json();
+  assert.equal(rBusy.ok, false);
+  assert.match(rBusy.error, /正忙/);
+
+  // Memo truncation guard
+  vm.runInContext('CONFIG.MAX_MEMO_CHARS = 50;', env.sandbox);
+  const rTrunc = env.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', mode: 'memo', text: '测'.repeat(80) }) } })
+    .json();
+  assert.equal(rTrunc.ok, true);
+  const memoFile = [...env.filesById.values()].find((f) => f.name.endsWith('-灵感速记.md'));
+  assert.ok(memoFile.content.includes('超过 50 字符上限已截断'));
+});
+
+test('21. SSRF and sensitive-query guardrails block before hitting defuddle.md / r.jina.ai / vxtwitter', () => {
+  const fetched = [];
+  const env = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url) => {
+      fetched.push(url);
+      throw new Error('Must never reach external parser for unsafe URL: ' + url);
+    },
+  });
+
+  const unsafeInputs = [
+    'http://100.64.1.2/internal',
+    'https://example.com/private?token=secret123',
+    'https://x.com/user/status/123456?access_token=leak',
+    'https://docs.google.com/document/d/abc',
+  ];
+
+  for (const badUrl of unsafeInputs) {
+    const out = env.sandbox
+      .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', url: badUrl }) } })
+      .json();
+    assert.equal(out.ok, false, `Unsafe URL must be blocked: ${badUrl}`);
+  }
+  assert.equal(fetched.length, 0, 'No external parser should be called for blocked URLs');
 });

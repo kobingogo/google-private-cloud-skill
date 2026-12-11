@@ -1,14 +1,16 @@
-# iOS 快捷指令一键剪藏器 v1.3.2（零改代码 · YouTube 极速入队 + `_inbox_urls.md` 队列 + 9KB 安全去重）
+# iOS 快捷指令一键剪藏器 v1.3.3（零改代码 · 双源高可用容灾 + `mode="memo"` 语音速记 + `_inbox_urls.md` 队列）
 
 本目录提供一套经过实测的 **iPhone 移动端收口方案**，直接绕开 X 网页 `⌘P` 丢图/带边栏、手拖粘乱格式，以及 iOS「文件」App 沙盒无法静默写入 Google Drive 子目录的限制。
 
-**v1.3.2 核心升级：全平台零漏链收口 + 单写手防冲突 + 紧凑 9KB 安全去重**
-基于你 Google 账号免费自带的 **Google Apps Script**（[Code.gs](./Code.gs)），在并发锁、`x:<statusId>` / `yt:<videoId>` / URL 哈希跨月主键去重（严格压在 GAS 9KB `ScriptProperties` 上限内）、`UrlFetchApp.fetchAll()` 并发拉图、中文口令安全提链与全链路 SSRF 防护基础上，新增：
-1. **YouTube 极速收口（+ 可选字幕提取）**：默认直走 `oEmbed` 1 秒取标题写入 `02_个人知识池/_inbox_urls.md`（交桌面 `yt-dlp` / Gemini Notebook 消化，绝不因机房 IP 撞 BotGuard 耗光 iOS 超时）；极客可把顶部 `YOUTUBE_INLINE_CAPTIONS` 设为 `true` 尝试在线拉取中/英公开字幕（失败仍优雅入队）。
-2. **`_inbox_urls.md` 跨平台待抓队列**：分享 **微信公众号 / 小红书 / 抖音 / B 站 / 知乎 / 微博**（或 JSON 显式传 `"mode": "inbox"`）时，跳过必撞登录墙的盲爬，1 秒按精确行去重追加到 `02_个人知识池/_inbox_urls.md`（`- [ ] 日期 | [平台] 标题 | URL`），坐回电脑一句「消费待抓队列」即可触发工作流 4B 批抓进池。
-3. **单写手索引防冲突**：为避免与桌面端 `scripts/scan_vault.py --sync-index` 双端并发覆写产生 Drive 冲突副本，`CONFIG.UPDATE_INDEX` 默认为 `false`（由桌面单写手原子刷新 `_INDEX.md`；纯手机无桌面用户可手动开启）。
+**v1.3.3 核心升级：网页 / X 双源高可用容灾 + 手机语音/文字灵感速记（直接替代 flomo）**
+基于你 Google 账号免费自带的 **Google Apps Script**（[Code.gs](./Code.gs)），在并发锁、`x:<statusId>` / `yt:<videoId>` / URL 哈希跨月主键去重（严格压在 GAS 9KB `ScriptProperties` 上限内）、`UrlFetchApp.fetchAll()` 并发拉图、中文口令安全提链与全链路 SSRF 防护基础上，提供：
+1. **公开网页双源高可用容灾（`defuddle.md → r.jina.ai → _inbox_urls.md`）**：默认优先调用 Obsidian CEO kepano 开源的 **`defuddle.md`**（MIT，原生输出干净 YAML 头 + Markdown），遇 429 限流 / 5xx / 网络波动 / 空正文 / 反爬 HTML 页时自动无缝切至 **`r.jina.ai`**；双源全失败则优雅降级落盘 `02_个人知识池/_inbox_urls.md`（`[公开网页·待补抓]`），**绝不丢链**（顶部可调 `WEBPAGE_PARSER_ORDER` / `DEFUDDLE_API_KEY` / `JINA_API_KEY`）。
+2. **X 解析双源降级（`api.fxtwitter.com → api.vxtwitter.com → _inbox_urls.md`）**：优先走 `api.fxtwitter.com` 还原 X Articles 长文结构、代码块语言与配图；遇限流/宕机自动切至 `api.vxtwitter.com` 兜底推文正文、配图、视频封面与引用推文；双源全失败自动入队 `_inbox_urls.md`（`[X·待补抓]`），全链路继续保持 SSRF、9KB 去重、并发锁与 `fetchAll` 护栏。
+3. **`mode: "memo"` 手机语音/文字灵感速记入口（替代 flomo）**：请求显式传 `"mode": "memo"`，或传入纯文本不含 URL 时，**全程零第三方外发请求**，在 `LockService` 保护下将带时间戳的灵感片段静默追加到 `00_AI_工作台/03_思考与成品库/YYYY-MM-灵感速记.md`（自动建/复目录、支持可选 `tags`/`note`、同分钟弱网重试幂等去重），持续为工作流 2（个人观点 Delta）和工作流 5（周日记忆蒸馏）攒素材。
+4. **YouTube 极速收口 + 登录墙跨平台队列**：YouTube 默认直走 `oEmbed` 1 秒入队（极客可把 `YOUTUBE_INLINE_CAPTIONS` 设为 `true` 尝试在线拉取公开字幕）；分享 **微信 / 小红书 / 抖音 / B 站 / 知乎 / 微博**（或显式 `"mode": "inbox"`）1 秒去重写入 `02_个人知识池/_inbox_urls.md`，坐回电脑说「消费待抓队列」触发工作流 4B 批抓进池。
+5. **单写手索引防冲突**：为避免与桌面端 `scripts/scan_vault.py --sync-index` 双端并发覆写产生 Drive 冲突副本，`CONFIG.UPDATE_INDEX` 默认为 `false`（由桌面单写手原子刷新 `_INDEX.md`；纯手机无桌面用户可手动开启）。
 
-顶部 1 行 `OUTPUT_MODE` 自由切换：
+顶部 1 行 `OUTPUT_MODE` 自由切换（并支持请求 JSON 临时覆盖）：
 
 | `OUTPUT_MODE` 档位 | 生成产物 | 最适合谁 |
 | :--- | :--- | :--- |
@@ -16,12 +18,13 @@
 | **`'gdoc'`** | 仅生成内嵌封面与正文实图的**原生 Google 文档** | **纯 Google AI Pro / NotebookLM 极简党**（云盘弹窗直勾听播客，永久离线内嵌实图） |
 | **`'both'`** | `02_个人知识池/` 生成原生 Google 文档 + `markdown/` 子目录存同名 `.md` | **双栖用户**：手机 Notebook 直勾文档，电脑 Agent / Obsidian 读 `.md`（内置图片内存缓存，每张图只下载一次） |
 | **`'inbox'`**（请求参数临时覆盖） | 直接追加到 `02_个人知识池/_inbox_urls.md` 待抓队列 | 手机上只想 1 秒把链接扔进待办队列、回电脑统一深抓的场景 |
+| **`'memo'`**（显式指定或纯文本无 URL 自动触发） | 带时间戳静默追加至 `00_AI_工作台/03_思考与成品库/YYYY-MM-灵感速记.md` | **通勤/散步语音闪念、随手记观点**（零订阅费替代 flomo，零第三方外发，自动喂给工作流 2/5） |
 
 配套图片防裂开关 **`MD_IMAGE_MODE`**：
 - `'remote_url'`（默认，最适合 **Notion 导入** / 单文件轻量保存）：`.md` 保留原图 URL，导入 Notion 自动拉图渲染；
 - `'drive_assets'`（最适合 **Obsidian 本地离线归档**）：自动把封面与全部配图一并下载到 `assets/<文章slug>/` 并写无空格相对路径（`./assets/.../cover.jpg`），哪怕原帖被删、图床失效依然永久图文完好。
 
-> **隐私与安全边界说明**：脚本本身与生成的文档/图片完全存放在你自己的 Google 账号下；但为了免登录提取公开内容，代码会将公开 X 链接发往第三方 `api.fxtwitter.com`，将公开普通网页链接发往第三方 `r.jina.ai` 解析。**因此仅用于剪藏公开内容，严禁剪藏公司内网、私密文档或带 `?token=`/`?sig=`/`@` 鉴权信息的链接**（`Code.gs` 已内置私网与敏感参数拦截）。
+> **隐私与安全边界说明**：脚本本身与生成的文档/图片完全存放在你自己的 Google 账号下；为免登录提取公开内容，公开 X 链接会按顺序发往第三方 `api.fxtwitter.com` / `api.vxtwitter.com`，公开普通网页链接会按顺序发往第三方 `defuddle.md` / `r.jina.ai` 解析；而 **`mode: "memo"` 灵感速记全程零第三方外发请求**，纯直写你自己的云盘。**剪藏功能仅用于公开内容，严禁剪藏公司内网、私密文档或带 `?token=`/`?sig=`/`@` 鉴权信息的链接**（`Code.gs` 已内置私网与敏感参数拦截；需登录态的网页请改用下方第六节推荐的电脑端 `Obsidian Web Clipper`）。
 
 ---
 
@@ -43,7 +46,7 @@
 ### 第 3 步：发布为 Web 应用
 1. 点右上角蓝色按钮「部署」→「新建部署」。
 2. 左上角齿轮选类型「Web 应用」：
-   - 说明：`iOS Clipper v1.3.2`
+   - 说明：`iOS Clipper v1.3.3`
    - 执行身份：**我（Me）**
    - 谁可以访问：**所有人（Anyone）**（`doPost` 入口强校验你专属的 32 位随机口令，没口令直接拒绝）
 3. 点「部署」，复制生成的 **`Web 应用网址`**（务必确认以 `/exec` 结尾，形如 `https://script.google.com/macros/s/AKfycb.../exec`）。
@@ -57,9 +60,15 @@
 把下面两个占位符换成你的网址和口令，在终端跑一下，看到 `"ok": true` 以及 `docUrl` / `mdUrl` 就说明云端接口 100% 就绪（注意：**不要加 `-X POST`**，`-d` 会自动以 POST 提交并在 Google 302 跳转时正确切为 GET；支持在 JSON 里传可选 `"mode":"markdown"` 与 `"imageMode":"drive_assets"` 临时覆盖默认配置）：
 
 ```bash
+# 1) 测试 X / 网页剪藏（自动走双源容灾）
 curl -sL "https://script.google.com/macros/s/你的部署ID/exec" \
   -H "Content-Type: application/json" \
   -d '{"token":"你的口令","url":"https://x.com/KobinFlow/status/2130100156163113416"}'
+
+# 2) 测试 mode="memo" 灵感速记（静默追加至 03_思考与成品库/YYYY-MM-灵感速记.md）
+curl -sL "https://script.google.com/macros/s/你的部署ID/exec" \
+  -H "Content-Type: application/json" \
+  -d '{"token":"你的口令","mode":"memo","text":"散步闪念：个人知识库真正的护城河是开放文件流。","tags":["观点","AI"]}'
 ```
 
 ---
@@ -95,22 +104,64 @@ curl -sL "https://script.google.com/macros/s/你的部署ID/exec" \
 > 2. **iCloud 快捷指令一键导入链接**：在自己手机拼完上面 4 个积木后，点顶部详情 →「设置 → 导入问题」添加 2 个问题（① 粘贴你的 `/exec` 网址 → 绑定积木 1 的 URL；② 粘贴你的 32 位口令 → 绑定积木 1 的 `token`）→ 点「共享 → 拷贝 iCloud 链接」。朋友点开链接只填 2 个空即可 30 秒用上！
 
 **真机实测用法**：
-- **X 长文 / 推文 / 公开网页**：点右下角 **分享图标** → 下滑点 **`存进知识池`** → 2–5 秒顶部弹出 `✅ 已静默存入 02_个人知识池`。
+- **X 长文 / 推文 / 公开网页**：点右下角 **分享图标** → 下滑点 **`存进知识池`** → 2–5 秒顶部弹出 `✅ 已静默存入 02_个人知识池`（若主源限流或异常会自动切备用源；双源全失效时自动落入 `_inbox_urls.md` 绝不丢链）。
+- **纯文本灵感直接共享**：在备忘录 / 微信 / 浏览器选中一段纯文字（不含 URL）→ 同样分享给 **`存进知识池`** → 自动识别为灵感速记并弹出 `💡 灵感已存入 03_思考与成品库`。
 - **微信公众号 / 小红书 / 抖音 / B 站 / 知乎 / 微博 / YouTube**：同样点分享（支持直接分享自带中文口令的文案，自动精准剥离中文提纯 URL）→ 1 秒弹出 `📥 已入待抓队列（_inbox_urls.md）`。坐回电脑后对桌面 Agent 说一句：
   > **`帮我消费待抓队列`**（触发工作流 4B：每次批抓 `<= 5` 条，优先调用 `Agent-Reach` / `yt-dlp` 存标准 `.md`，失败标 `[!]` 防死循环，完成后自动 `--sync-index` 刷新索引）。
 
 ---
 
-## 四、各平台怎么消费落盘文件？
+## 四、2 步拼装 iPhone「语音闪念速记」快捷指令（直接替代 flomo，复用同一接口）
+
+无需重新部署任何脚本，直接复用上面的 `/exec` 网址与 32 位口令。打开 **「快捷指令」** App 点 `+` 新建，名称设为 **`闪念速记`**（推荐绑定到 iPhone 动作按钮 / 锁屏小组件 / 辅助触控「轻点背面」，或直接喊「嘿 Siri，闪念速记」）：
+
+1. **积木 1：`听写文本`（Dictate Text）**
+   - 语言选 **中文（普通话 - 中国大陆）**，停止聆听按习惯选「短暂停顿后」或「轻点时」；
+   - （若偏好打字输入，将本块换成 **`请求输入`（Ask for Input）**，提示语填 `记录一条灵感…` 即可）。
+2. **积木 2：`获取 URL 内容`（Get Contents of URL）**
+   - URL：粘入同一个 **`/exec` 网址**；
+   - 展开蓝圈 `⌄` → 方法改 **`POST`**，请求体保持 **`JSON`**；
+   - `+ 添加新字段`（文本）：键 `token`，值粘入你的 **32 位口令**；
+   - `+ 添加新字段`（文本）：键 `mode`，值填 **`memo`**；
+   - `+ 添加新字段`（文本）：键 `text`，值选变量 **`听写文本`**（可选再加键 `tags` 如 `观点,AI` 或键 `note` 如 `语音速记`）。
+
+> **可选第 3 步（弹窗确认）**：如果希望录完后顶部弹出 `💡 灵感已存入 03_思考与成品库`，照搬第三节的 3 个收尾积木（`获取字典值(notifyTitle)` + `获取字典值(notifyBody)` + `显示通知`）接在积木 2 下方即可；不加也能后台静默落盘。
+
+**为什么这 2 步能直接替代 flomo？**
+- 每次口述都会按北京时间自动追加到 **`00_AI_工作台/03_思考与成品库/YYYY-MM-灵感速记.md`**（含标准 YAML 头与 `### YYYY-MM-DD HH:mm` 时间戳小节，同分钟弱网重试自动幂等防重）；
+- 坐回电脑触发 **工作流 2（出大纲/视频脚本）** 时，`scan_vault.py` 会自动把本月 `灵感速记.md` 列入 `03_思考与成品库` 候选，专门用来与外部资料碰撞提炼你的**个人差异点（Delta）**；
+- 触发 **工作流 5（周日记忆蒸馏）** 时，你一周零碎的散步/通勤观点已自动归位在 `03_思考与成品库`，不再散落微信文件传输助手或付费卡片笔记里。
+
+---
+
+## 五、各平台怎么消费落盘文件？
 
 - **Google AI Pro / Gemini Notebook**：在云端硬盘直接勾选 `02_个人知识池/` 里的原生 Google 文档听播客、出幻灯片，或在 Gemini App 输入 `@Google 云端硬盘` 直读。
-- **Antigravity / Claude Code / `tobi/qmd`**：通过 Google Drive 桌面流式盘毫秒级直读 `.md`（默认 `'markdown'` 模式直接落在 `02_个人知识池/*.md`；`'both'` 模式落在 `02_个人知识池/markdown/*.md`），零云端插件消耗。
-- **Obsidian**：将 Google Drive 桌面流式盘里的 `02_个人知识池/`（或 `'both'` 模式下的 `markdown/` 子目录）设为 Vault 或软链到现有 Vault（建议把 `MD_IMAGE_MODE` 设为 `'drive_assets'`，自动生成无空格 ASCII+哈希目录 `./assets/<slug-hash>/` 实现永久离线看图）。
+- **Antigravity / Claude Code / `tobi/qmd`**：通过 Google Drive 桌面流式盘毫秒级直读 `.md`（默认 `'markdown'` 模式直接落在 `02_个人知识池/*.md`；`'both'` 模式落在 `02_个人知识池/markdown/*.md`；闪念速记落在 `03_思考与成品库/YYYY-MM-灵感速记.md`），零云端插件消耗。
+- **Obsidian**：将 Google Drive 桌面流式盘里的 `00_AI_工作台/`（或 `02_个人知识池/`）设为 Vault 或软链到现有 Vault（建议把 `MD_IMAGE_MODE` 设为 `'drive_assets'`，自动生成无空格 ASCII+哈希目录 `./assets/<slug-hash>/` 实现永久离线看图）。
 - **Notion / 飞书 / Logseq**：在 `MD_IMAGE_MODE: 'remote_url'` 模式下，直接把单个 `.md` 拖进 Notion「导入 → Markdown」，封面、配图、标题与带语言标识的代码块自动还原（注意：若使用 `'drive_assets'` 离线图模式，导入 Notion 时需把 `.md` 与 `assets/` 一并打包为 `.zip` 导入）。
 
 ---
 
-## 五、备选路线 1：纯零代码 iOS 快捷指令（仅限 Safari 公开网页，2 步手动选目录）
+## 六、黄金互补搭配：手机 `ios-clipper` + 电脑 `Obsidian Web Clipper`
+
+这套私有云体系的底层哲学是 **「开放文件流，不绑定单一客户端」**。在移动端和桌面端，两者形成近乎完美的互补（且网页抽取同源采用 Obsidian CEO kepano 开源的 MIT **`defuddle`** 引擎，产物格式天然一致）：
+
+| 维度 | 手机端：`ios-clipper`（本工具） | 电脑浏览器：`Obsidian Web Clipper`（官方免费扩展） |
+| :--- | :--- | :--- |
+| **核心主场** | 通勤、散步、刷手机时的 **X 长文/推文、公开网页、登录墙入队、语音闪念** | 桌面深度阅读时的 **需登录网页、付费专栏、会员文档、重交互长页面** |
+| **登录态 / 隐私** | 仅解析公开链接（无登录态；登录墙链接 1 秒入 `_inbox_urls.md`） | 直接复用本机浏览器已登录的 DOM，**零第三方中转、绝不外发 Cookie** |
+| **落盘位置** | Google Drive 云端直写 `02_个人知识池/` 与 `03_思考与成品库/` | 通过桌面流式盘直接保存到同一个 `00_AI_工作台/02_个人知识池/` |
+| **统一产物** | 带 YAML 头的标准 `.md`（+ 可选本地 `assets/` 或原生 Google 文档） | 带 YAML 头的标准 `.md`（可直接与本库无缝混排） |
+
+**推荐 3 步打通桌面端互补流**：
+1. 在 Chrome / Safari / Arc 安装免费开源扩展 **[Obsidian Web Clipper](https://obsidian.md/clipper)**；
+2. 将 Google Drive 桌面流式盘里的 `00_AI_工作台` 挂为 Obsidian Vault（若不用 Obsidian 客户端，也可用扩展的「下载 `.md` 文件」直接存进 `00_AI_工作台/02_个人知识池/`）；
+3. 在扩展模板里把默认路径设为 `02_个人知识池`，文件名模板设为 `{{date|date:"YYYY-MM"}}-网页-{{title|safe_name}}`，并在 Properties 里保留 `title` / `source` / `saved_date` / `tags`——此后无论手机还是电脑剪进来的干货，全部在同一个开放目录汇合，一句「刷新知识池索引」或跑工作流 2 即可全库毫秒级召回。
+
+---
+
+## 七、备选路线：纯零代码 iOS 快捷指令（仅限 Safari 公开网页，2 步手动选目录）
 
 如果不愿碰任何脚本，且**只需要剪藏 Safari 普通公开网页**（X 推文与 X 长文因登录墙与复杂结构，请统一使用上面的 Apps Script 方案），可在快捷指令里纯拖拽拼一条 `.md` 收口流：
 

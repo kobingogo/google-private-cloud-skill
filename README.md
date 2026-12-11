@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/kobingogo/google-private-cloud-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/kobingogo/google-private-cloud-skill/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.3.2-blue.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.3.3-blue.svg)](./CHANGELOG.md)
 
 只靠一张 **Google AI Pro** 订阅（5TB 开放底盘 + Antigravity 桌面 Agent + Gemini Notebook / Live / Scheduled Actions），不写代码、不买额外笔记与同步软件，跑通一套 **「自动选题雷达 → 研报播客消化 → 散步观点碰撞 → 10 分钟出带出处长文/视频脚本 → 视觉化一鱼多吃 → 周日复盘进化」** 的 24 小时一人 AI 生产引擎。
 
@@ -53,7 +53,7 @@
 
 ## 装完后，日常只需说这几句大白话
 
-| 你想做什么 | 直接发给 Agent | 后台自动执行的确定性护栏（v1.3.2） |
+| 你想做什么 | 直接发给 Agent | 后台自动执行的确定性护栏（v1.3.3） |
 | :--- | :--- | :--- |
 | **一键环境体检（新增）** | `体检私有云` / `跑一下 doctor` | 运行 `scripts/doctor.py` 出红绿灯报告：查 ZIP 套壳、命中 `01_个人与家庭档案` 直接 `exit 2` 硬拦、查说明书新鲜度心跳与 `_INDEX.md` / `_inbox_urls.md` 积压 |
 | **首次建库 + 写说明书** | （安装时自动触发）`把 5TB 私有云底盘和说明书建起来` | 先采访 3 题、按父目录 ID + `trashed=false` 查重防副本、已有非空说明书不覆盖、移动受限时自动降级吐直链 |
@@ -69,7 +69,7 @@
 
 ```text
 google-private-cloud-skill/
-├── SKILL.md                  # 6 条工作流（0–5）+ 7 道门禁 + 顺风车心跳（v1.3.2，Agent 读取入口）
+├── SKILL.md                  # 6 条工作流（0–5）+ 7 道门禁 + 顺风车心跳（v1.3.3，Agent 读取入口）
 ├── CHANGELOG.md              # 版本迭代记录
 ├── LICENSE                   # MIT 开源协议
 ├── scripts/                  # 【v1.3.2 新增】零依赖 Python 确定性工程脚本（防长对话规则衰减）
@@ -81,9 +81,9 @@ google-private-cloud-skill/
 │   ├── guardrails.md         # 踩坑对照表 + 配套 3 张复制即用短卡（含周日早报 3 条进化草案）
 │   └── video-script-guide.md # 口播与视频脚本专项生产规范（字数时长控拍 + 提词器稿 + A/B-Roll 分镜表）
 ├── extras/
-│   └── ios-clipper/          # 【极客彩蛋 v1.3.2】YouTube 极速入队/可选字幕 + _inbox_urls.md 跨平台待抓队列 + 9KB 安全去重
+│   └── ios-clipper/          # 【极客彩蛋 v1.3.3】网页/X 双源高可用容灾 + mode="memo" 语音速记（替代 flomo）+ _inbox_urls.md 队列
 ├── tests/
-│   ├── ios_clipper.test.mjs  # 零依赖 Node 回归测试套件（并发锁 / 主键去重 / SSRF / YouTube / 队列）
+│   ├── ios_clipper.test.mjs  # 零依赖 Node 回归测试套件（21 组：双源容灾 / memo 速记 / 并发锁 / 去重 / SSRF / YouTube / 队列）
 │   └── test_scripts.py       # 零依赖 Python 单元测试套件（覆盖 4 个确定性脚本全边界）
 └── .github/workflows/
     └── ci.yml                # GitHub Actions 自动化 Node + Python 回归与隐私守卫流水线

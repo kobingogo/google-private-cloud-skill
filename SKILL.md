@@ -1,6 +1,6 @@
 ---
 name: google-private-cloud
-version: 1.3.2
+version: 1.3.3
 description: >-
   Google AI Pro 24 小时一人 AI 生产引擎工程化工作流（基于 5TB Google Drive 开放文件流）。
   内置零依赖确定性体检与扫描脚本（scripts/doctor.py、scan_vault.py、lint_manual.py、plan_rename.py）、
@@ -58,6 +58,7 @@ description: >-
     │   ├── _INDEX.md              # [v1.3.2] 单行增量索引（突破 200+ 篇大库与云端单页 100 条分页限制）
     │   └── _inbox_urls.md         # [v1.3.2] 手机剪藏的微信/小红书/抖音/B站/无字幕 YT 待抓队列
     └── 03_思考与成品库/           # L2 温区·个人散步笔记、历史定稿成品、按季度切分的「历史归档_YYYY_Q*」
+        ├── YYYY-MM-灵感速记.md    # [v1.3.3] 手机语音/文字闪念速记（ios-clipper mode="memo" 自动追加，供工作流 2/5 提炼个人 Delta）
         └── visuals/               # [v1.3.2] 视觉架构图 HTML / PNG 专属落盘目录
 ```
 

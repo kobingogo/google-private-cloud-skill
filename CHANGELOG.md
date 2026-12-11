@@ -2,6 +2,17 @@
 
 All notable changes to `google-private-cloud-skill` are documented here.
 
+## [1.3.3] - 2026-12-11
+
+### iOS Clipper High-Availability Failover & Mobile Voice Memo (`extras/ios-clipper/Code.gs` + `README.md`)
+- **Dual-source public webpage failover (`defuddle.md → r.jina.ai → _inbox_urls.md`)**: integrated MIT-licensed `https://defuddle.md/<URL>` (with YAML frontmatter parsing, `author` extraction, duplicate H1 stripping, and optional `DEFUDDLE_API_KEY`) as primary parser alongside `https://r.jina.ai/<URL>` (`WEBPAGE_PARSER_ORDER: ['defuddle', 'jina']`). Automatically switches engine on 429 (zero wasted sleep retries), 5xx, network errors, empty content, or HTML error pages, and gracefully degrades to `02_个人知识池/_inbox_urls.md` (`[公开网页·待补抓]`) when both fail so links are never dropped.
+- **Dual-source X failover (`api.fxtwitter.com → api.vxtwitter.com → _inbox_urls.md`)**: keeps `fxtwitter` as primary for full X Articles structure/code fences/covers, seamlessly fails over to `vxtwitter` (text, `media_extended`/`mediaURLs`, quoted tweets `qrt`) on 429/5xx/errors/empty responses, and degrades to `_inbox_urls.md` (`[X·待补抓]`) when both fail—preserving all existing SSRF, 9KB UTF-8 dedupe, `LockService`, and `UrlFetchApp.fetchAll()` guardrails. `initClipper()` disables inbox fallback during smoke tests so offline setup never pollutes `_inbox_urls.md`.
+- **New `mode: "memo"` voice/text thought capture (flomo replacement)**: when `"mode": "memo"` is explicitly set or plain text without a URL is sent (excluding explicit `mode: "inbox"`), performs **zero outbound HTTP requests**, acquires `LockService`, auto-creates/reuses `00_AI_工作台/03_思考与成品库/`, and appends timestamped (`### YYYY-MM-DD HH:mm`) entries with optional `tags`/`note`, truncation guard (`MAX_MEMO_CHARS`), and same-minute retry idempotency to `YYYY-MM-灵感速记.md`—feeding personal viewpoints directly into Workflow 2 (Delta extraction) and Workflow 5 (weekly distillation).
+- **Documentation (`extras/ios-clipper/README.md`)**: documented dual-source failover, added a 2-step iPhone voice memo Shortcuts guide (`听写文本` + `获取 URL 内容`), and added the **"Mobile `ios-clipper` + Desktop `Obsidian Web Clipper`"** complementary setup guide.
+
+### Tests
+- Expanded `tests/ios_clipper.test.mjs` from 16 to **21 test suites**, adding full coverage for webpage dual-engine failover (429/502/empty/HTML/both-fail), X `fxtwitter → vxtwitter → _inbox_urls.md` failover with SSRF & `fetchAll` assertions, explicit/implicit `mode: "memo"` capture & same-minute dedupe, lock contention, truncation, and pre-parser SSRF blocking.
+
 ## [1.3.2] - 2026-12-11
 
 ### Retention Leap: Piggyback Heartbeat & 30-Second Rescue Mode (`SKILL.md` + `references/guardrails.md`)

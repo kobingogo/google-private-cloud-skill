@@ -1,13 +1,14 @@
 /**
- * Google AI Pro 私有云 · iOS 快捷指令一键剪藏器 v1.3.2
- * （零改代码 + 并发锁 + 主键去重 + fetchAll 并发拉图 + YouTube 轻量字幕 + _inbox_urls.md 待抓队列 + _INDEX.md 自动索引）
+ * Google AI Pro 私有云 · iOS 快捷指令一键剪藏器 v1.3.3
+ * （零改代码 + 双源高可用容灾 + mode="memo" 灵感速记 + 并发锁 + 9KB 安全主键去重 + fetchAll 并发拉图 + _inbox_urls.md 待抓队列）
  *
  * 支持：
- *   1. X 长文（X Articles，含 /status/ 与 /article/ 链接）与普通推文：通过免登录 api.fxtwitter.com 提取完整结构、代码块语言、封面与配图
- *   2. YouTube 公开视频 / Shorts：零额外 Key 提取公开中/英字幕分段整理；遇无字幕或受限自动 oEmbed 取标题并优雅落入 _inbox_urls.md 待抓队列
- *   3. 微信 / 小红书 / 抖音 / B 站等登录墙链接（或显式 mode="inbox"）：跳过必败爬虫，1 秒去重写入 02_个人知识池/_inbox_urls.md，回电脑交 Agent-Reach / yt-dlp 批抓
- *   4. 普通公开博客 / 资讯网页：通过 r.jina.ai 提取去边栏纯净正文
- *   5. 三种落盘模式（CONFIG.OUTPUT_MODE）：'markdown'（默认） | 'gdoc' | 'both'，成功写入后自动增量更新 02_个人知识池/_INDEX.md
+ *   1. X 长文（X Articles，含 /status/ 与 /article/ 链接）与普通推文：api.fxtwitter.com → api.vxtwitter.com → _inbox_urls.md 自动降级，绝不丢链
+ *   2. 普通公开博客 / 资讯网页：defuddle.md（MIT）→ r.jina.ai → _inbox_urls.md 双引擎自动容灾，单源 429/5xx/空正文自动切换
+ *   3. 手机语音/文字灵感速记（mode="memo" 或纯文本不含 URL）：零外发请求，带时间戳静默追加至 00_AI_工作台/03_思考与成品库/YYYY-MM-灵感速记.md
+ *   4. YouTube 公开视频 / Shorts：默认 oEmbed 1 秒极速入队（可选开启公开字幕抓取），失败优雅落入 _inbox_urls.md
+ *   5. 微信 / 小红书 / 抖音 / B 站 / 知乎 / 微博等登录墙链接（或显式 mode="inbox"）：跳过必败爬虫，1 秒去重写入 02_个人知识池/_inbox_urls.md
+ *   6. 输出模式（CONFIG.OUTPUT_MODE）：'markdown'（默认） | 'gdoc' | 'both'，并支持单次请求覆盖 'inbox' / 'memo'
  *
  * 极简部署（无需改代码）：
  *   1. 新建项目粘贴本文件 → 顶部函数下拉栏选 `initClipper` 点「运行」
@@ -37,7 +38,13 @@ const CONFIG = {
   TARGET_FOLDER_ID: '',
   PARENT_FOLDER_NAME: '00_AI_工作台',
   TARGET_FOLDER_NAME: '02_个人知识池',
-  // 若云盘尚未建好 00_AI_工作台/02_个人知识池，自动创建（独立使用剪藏器也能开箱即用）
+  // 【v1.3.3 新增】手机语音/文字灵感速记目录（默认落在 00_AI_工作台/03_思考与成品库/YYYY-MM-灵感速记.md）
+  MEMO_FOLDER_ID: '',
+  MEMO_FOLDER_NAME: '03_思考与成品库',
+  MEMO_FILE_SUFFIX: '-灵感速记.md',
+  // 单条灵感速记字符上限
+  MAX_MEMO_CHARS: 20000,
+  // 若云盘尚未建好 00_AI_工作台/02_个人知识池（或 03_思考与成品库），自动创建（独立使用剪藏器也能开箱即用）
   AUTO_CREATE_FOLDER: true,
 
   // 命名日期时区（默认北京时间，避免新脚本默认 UTC/美区时区导致月初日期偏移）
@@ -46,7 +53,10 @@ const CONFIG = {
   // 去重开关：true = 同一主键（x:<statusId> / 标准化 URL 哈希）或同名文件已存在时跳过重复创建；false = 追加 _v2 / _v3
   DEDUPE_BY_NAME: true,
 
-  // 【可选】若频繁剪藏普通网页遇 r.jina.ai 匿名 429 限流，可填入免费申请的 Jina API Key
+  // 【v1.3.3 新增】公开网页双源解析顺序（默认 defuddle.md 优先，429/5xx/空正文自动切 r.jina.ai，双源皆败优雅入 _inbox_urls.md）
+  WEBPAGE_PARSER_ORDER: ['defuddle', 'jina'],
+  // 【可选】若高频剪藏普通网页遇匿名限流，可按需填入 defuddle.md 或 Jina API Key
+  DEFUDDLE_API_KEY: '',
   JINA_API_KEY: '',
 
   // 是否自动拉取图片（gdoc 内嵌 / drive_assets 离线落盘；单图失败或超限自动降级为链接，绝不导致保存失败）
@@ -77,7 +87,7 @@ const CONFIG = {
   YOUTUBE_SUBTITLE_LANGS: ['zh-Hans', 'zh-CN', 'zh', 'zh-Hant', 'en'],
 };
 
-const USER_AGENT_ = 'GoogleAppsScript-PrivateCloudClipper/1.3.2';
+const USER_AGENT_ = 'GoogleAppsScript-PrivateCloudClipper/1.3.3';
 const TOKEN_PROP_KEY_ = 'CLIPPER_SECRET_TOKEN';
 const SEEN_INDEX_PROP_KEY_ = 'CLIPPER_SEEN_INDEX_V1';
 const MAX_SEEN_INDEX_ENTRIES_ = 80;
@@ -127,7 +137,14 @@ function initClipper() {
   if (!smokeError) {
     try {
       const sampleUrl = 'https://x.com/KobinFlow/status/2130100156163113416';
-      smokeRes = clipUrlToDrive_(sampleUrl, '来自 initClipper 初始化冒烟测试', outputMode, mdImageMode, Date.now());
+      smokeRes = clipUrlToDrive_(
+        sampleUrl,
+        '来自 initClipper 初始化冒烟测试',
+        outputMode,
+        mdImageMode,
+        Date.now(),
+        { allowInboxFallback: false }
+      );
     } catch (err) {
       smokeError = '远端冒烟测试跳过（不影响部署，可直接发布 Web 应用）：' + (err && err.message ? err.message : String(err));
     }
@@ -174,7 +191,8 @@ function doGet() {
 /**
  * iOS 快捷指令 POST 入口（带 LockService 并发锁，防重试双建重复目录/文档）
  * 请求体 JSON 示例：
- *   { "token": "你的口令", "url": "https://x.com/...", "note": "可选备注", "mode": "markdown", "imageMode": "remote_url" }
+ *   1. 网页 / X 剪藏：{ "token": "你的口令", "url": "https://x.com/...", "note": "可选备注", "mode": "markdown", "imageMode": "remote_url" }
+ *   2. 灵感速记（显式 mode="memo" 或纯文本不含 URL）：{ "token": "你的口令", "mode": "memo", "text": "散步想到...", "tags": ["观点"] }
  */
 function doPost(e) {
   const startedAt = Date.now();
@@ -192,15 +210,42 @@ function doPost(e) {
       return errorResponse_('口令校验失败（token mismatch）');
     }
 
+    const explicitMode = payload.mode ? normalizeOutputMode_(payload.mode) : '';
+    const outputMode = normalizeOutputMode_(payload.mode || CONFIG.OUTPUT_MODE);
+    const mdImageMode = normalizeMdImageMode_(payload.imageMode || CONFIG.MD_IMAGE_MODE);
+
     const rawUrl = extractFirstUrl_(payload.url);
+    const isExplicitMemo = outputMode === 'memo';
+    const isImplicitMemo = !rawUrl && explicitMode !== 'inbox';
+
+    // 路径 1：灵感速记入口（显式 mode="memo"，或传入纯文本不含 URL）——全程零第三方外发请求
+    if (isExplicitMemo || isImplicitMemo) {
+      const memo = extractMemoPayload_(payload, isExplicitMemo);
+      if (!memo.text) {
+        return errorResponse_(
+          isExplicitMemo
+            ? '灵感速记内容为空（请传入 text 或 url 字段）'
+            : '未识别到有效链接或灵感内容（url / text 为空）'
+        );
+      }
+
+      if (typeof LockService !== 'undefined' && LockService.getScriptLock) {
+        lock = LockService.getScriptLock();
+        lockAcquired = lock.tryLock ? lock.tryLock(15000) : (lock.waitLock(15000), true);
+        if (!lockAcquired) {
+          return errorResponse_('剪藏器正忙（上一条分享仍在落盘），请 5 秒后重试');
+        }
+      }
+
+      const memoResult = appendMemoToDrive_(memo.text, memo.note, memo.tags);
+      return jsonResponse(memoResult);
+    }
+
     if (!rawUrl) {
       return errorResponse_('未识别到有效链接（url 为空）');
     }
 
-    const outputMode = normalizeOutputMode_(payload.mode || CONFIG.OUTPUT_MODE);
-    const mdImageMode = normalizeMdImageMode_(payload.imageMode || CONFIG.MD_IMAGE_MODE);
-
-    // 始终拦截内网/私网主机；仅对需要外发第三方解析的链接拦截敏感查询参数（不误杀直入本地 _inbox_urls.md 的链接）
+    // 路径 2：链接剪藏入口——始终拦截内网/私网主机；仅对需要外发第三方解析的链接拦截敏感查询参数（不误杀直入本地 _inbox_urls.md 的链接）
     assertPublicSafeHost_(rawUrl);
     const preWalled = outputMode === 'inbox' || Boolean(detectInboxPlatform_(rawUrl));
     let resolvedUrl = rawUrl;
@@ -251,7 +296,8 @@ function testWithSampleXArticle() {
 
 /* ==================== 核心剪藏与统一渲染调度 ==================== */
 
-function clipUrlToDrive_(url, userNote, outputMode, mdImageMode, startedAt) {
+function clipUrlToDrive_(url, userNote, outputMode, mdImageMode, startedAt, options) {
+  const opts = options || {};
   const startMs = startedAt || Date.now();
   const targetFolder = resolveTargetFolder_();
   const dedupeKey = computeSourceDedupeKey_(url);
@@ -290,14 +336,21 @@ function clipUrlToDrive_(url, userNote, outputMode, mdImageMode, startedAt) {
   }
 
   const parsed = parseSourceUrl_(url, userNote);
-  // 若解析器判定需要优雅降级进待抓队列（如 YouTube 无字幕或风控同意页），绝不丢链
+  // 若解析器判定需要优雅降级进待抓队列（如双源网页/X 解析失败、YouTube 无字幕或风控同意页），绝不丢链
   if (parsed && parsed.kind === 'inbox_fallback') {
+    if (opts.allowInboxFallback === false) {
+      throw new Error(parsed.fallbackReason || '远端解析失败');
+    }
+    const combinedNote =
+      userNote && parsed.fallbackReason
+        ? userNote + '（' + parsed.fallbackReason + '）'
+        : userNote || parsed.fallbackReason || '';
     return appendToInboxQueue_(
       targetFolder,
       url,
-      parsed.platformLabel || 'YouTube·待补字幕',
+      parsed.platformLabel || '待抓网页',
       parsed.displayTitle || '',
-      userNote || parsed.fallbackReason || '',
+      combinedNote,
       dedupeKey
     );
   }
@@ -369,6 +422,7 @@ function clipUrlToDrive_(url, userNote, outputMode, mdImageMode, startedAt) {
     ok: true,
     mode: bothSkipped ? 'duplicate_skipped' : parsed.kind,
     outputMode: outputMode,
+    parser: parsed.parserEngine || '',
     title: primaryTitle,
     notifyTitle: notifyTitle,
     notifyBody: primaryTitle,
@@ -413,34 +467,77 @@ function parseSourceUrl_(url, userNote) {
   return parseGeneralWebpage_(url, userNote);
 }
 
-/* ==================== 解析器 A：X 长文 / 推文 → 统一 IR ==================== */
+/* ==================== 解析器 A：X 长文 / 推文双源高可用容灾 → 统一 IR ==================== */
 
 function parseXStatus_(user, statusId, originalUrl, userNote) {
-  const apiUrl = 'https://api.fxtwitter.com/' + encodeURIComponent(user) + '/status/' + statusId;
-  const resp = fetchWithRetry_(apiUrl, {
-    method: 'get',
-    muteHttpExceptions: true,
-    headers: { 'User-Agent': USER_AGENT_ },
-  });
+  const tz = CONFIG.TIMEZONE || Session.getScriptTimeZone();
+  const now = new Date();
+  const ym = Utilities.formatDate(now, tz, 'yyyy-MM');
+  const today = Utilities.formatDate(now, tz, 'yyyy-MM-dd');
+  const failReasons = [];
 
-  if (resp.getResponseCode() !== 200) {
-    throw new Error('拉取 X 内容失败（HTTP ' + resp.getResponseCode() + '），请确认该帖为公开状态');
+  // 主源：api.fxtwitter.com（支持完整 X Articles 长文结构与普通推文）
+  const fxRes = fetchXViaFxTwitter_(user, statusId, originalUrl, userNote, ym, today);
+  if (fxRes.ok) {
+    return fxRes.parsed;
+  }
+  failReasons.push(fxRes.reason);
+
+  // 备源：api.vxtwitter.com（fxtwitter 限流 / 5xx / 异常 / 空正文时自动无缝切源）
+  const vxRes = fetchXViaVxTwitter_(user, statusId, originalUrl, userNote, ym, today);
+  if (vxRes.ok) {
+    return vxRes.parsed;
+  }
+  failReasons.push(vxRes.reason);
+
+  // 双源皆败：优雅降级进 02_个人知识池/_inbox_urls.md，绝不丢链
+  return {
+    kind: 'inbox_fallback',
+    platformLabel: 'X·待补抓',
+    displayTitle: '@' + user + ' status/' + statusId,
+    fallbackReason: 'X 双源解析失败（' + failReasons.join('；') + '），已自动转入待抓队列防丢链',
+  };
+}
+
+function fetchXViaFxTwitter_(user, statusId, originalUrl, userNote, ym, today) {
+  const apiUrl = 'https://api.fxtwitter.com/' + encodeURIComponent(user) + '/status/' + statusId;
+  let resp;
+  try {
+    resp = fetchWithRetry_(
+      apiUrl,
+      {
+        method: 'get',
+        muteHttpExceptions: true,
+        headers: { 'User-Agent': USER_AGENT_ },
+      },
+      { maxAttempts: 2, retry429: false }
+    );
+  } catch (err) {
+    return { ok: false, reason: 'fxtwitter 网络异常: ' + (err && err.message ? err.message : String(err)) };
   }
 
-  const data = JSON.parse(resp.getContentText('UTF-8'));
+  const code = resp.getResponseCode();
+  if (code !== 200) {
+    return { ok: false, reason: 'fxtwitter HTTP ' + code };
+  }
+
+  let data;
+  try {
+    data = JSON.parse(resp.getContentText('UTF-8'));
+  } catch (_) {
+    return { ok: false, reason: 'fxtwitter 返回无效 JSON' };
+  }
+
   const tweet = data && data.tweet;
   if (!tweet) {
-    throw new Error('接口未返回有效推文数据');
+    return { ok: false, reason: 'fxtwitter 未返回有效推文数据' };
   }
 
   const authorName = (tweet.author && tweet.author.name) || user;
   const authorHandle = (tweet.author && tweet.author.screen_name) || user;
-  const tz = CONFIG.TIMEZONE || Session.getScriptTimeZone();
-  const ym = Utilities.formatDate(new Date(), tz, 'yyyy-MM');
-  const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
 
   // 情况 1：X Articles 长文
-  if (tweet.article && tweet.article.content && tweet.article.content.blocks) {
+  if (tweet.article && tweet.article.content && Array.isArray(tweet.article.content.blocks)) {
     const art = tweet.article;
     const rawTitle = art.title || ('X长文-' + authorHandle);
     const cleanTitle = sanitizeTitle_(rawTitle);
@@ -518,19 +615,25 @@ function parseXStatus_(user, statusId, originalUrl, userNote) {
       else blocks.push({ type: 'p', text: fullText });
     });
 
-    return {
-      kind: 'x_article',
-      statusId: statusId,
-      baseName: baseName,
-      displayTitle: rawTitle,
-      author: authorName + ' (@' + authorHandle + ')',
-      sourceUrl: originalUrl,
-      savedDate: today,
-      note: userNote,
-      coverUrl: coverUrl,
-      blocks: blocks,
-      tags: ['clipper', 'x-article'],
-    };
+    if (blocks.length > 0 || coverUrl) {
+      return {
+        ok: true,
+        parsed: {
+          kind: 'x_article',
+          parserEngine: 'fxtwitter',
+          statusId: statusId,
+          baseName: baseName,
+          displayTitle: rawTitle,
+          author: authorName + ' (@' + authorHandle + ')',
+          sourceUrl: originalUrl,
+          savedDate: today,
+          note: userNote,
+          coverUrl: coverUrl,
+          blocks: blocks,
+          tags: ['clipper', 'x-article'],
+        },
+      };
+    }
   }
 
   // 情况 2：普通推文 / 长推文（Note Tweet）——附 6 位 statusId 尾缀防同作者系列帖重名碰撞
@@ -558,18 +661,129 @@ function parseXStatus_(user, statusId, originalUrl, userNote) {
     });
   }
 
+  if (blocks.length === 0) {
+    return { ok: false, reason: 'fxtwitter 返回空正文' };
+  }
+
   return {
-    kind: 'x_tweet',
-    statusId: statusId,
-    baseName: baseName,
-    displayTitle: authorName + ' (@' + authorHandle + ')',
-    author: authorName + ' (@' + authorHandle + ')',
-    sourceUrl: originalUrl,
-    savedDate: today,
-    note: userNote,
-    coverUrl: '',
-    blocks: blocks,
-    tags: ['clipper', 'x-tweet'],
+    ok: true,
+    parsed: {
+      kind: 'x_tweet',
+      parserEngine: 'fxtwitter',
+      statusId: statusId,
+      baseName: baseName,
+      displayTitle: authorName + ' (@' + authorHandle + ')',
+      author: authorName + ' (@' + authorHandle + ')',
+      sourceUrl: originalUrl,
+      savedDate: today,
+      note: userNote,
+      coverUrl: '',
+      blocks: blocks,
+      tags: ['clipper', 'x-tweet'],
+    },
+  };
+}
+
+function fetchXViaVxTwitter_(user, statusId, originalUrl, userNote, ym, today) {
+  const apiUrl = 'https://api.vxtwitter.com/' + encodeURIComponent(user) + '/status/' + statusId;
+  let resp;
+  try {
+    resp = fetchWithRetry_(
+      apiUrl,
+      {
+        method: 'get',
+        muteHttpExceptions: true,
+        headers: { 'User-Agent': USER_AGENT_ },
+      },
+      { maxAttempts: 2, retry429: false }
+    );
+  } catch (err) {
+    return { ok: false, reason: 'vxtwitter 网络异常: ' + (err && err.message ? err.message : String(err)) };
+  }
+
+  const code = resp.getResponseCode();
+  if (code !== 200) {
+    return { ok: false, reason: 'vxtwitter HTTP ' + code };
+  }
+
+  let data;
+  try {
+    data = JSON.parse(resp.getContentText('UTF-8'));
+  } catch (_) {
+    return { ok: false, reason: 'vxtwitter 返回无效 JSON' };
+  }
+
+  if (!data || typeof data !== 'object') {
+    return { ok: false, reason: 'vxtwitter 未返回有效数据' };
+  }
+  if (data.code !== undefined && Number(data.code) !== 200) {
+    return { ok: false, reason: 'vxtwitter code ' + data.code };
+  }
+
+  const authorName = data.user_name || (data.author && data.author.name) || user;
+  const authorHandle = data.user_screen_name || (data.author && data.author.screen_name) || user;
+  const rawText = String(data.text || '').trim();
+  const snippet = sanitizeTitle_(rawText.split('\n')[0].slice(0, 24) || ('推文-' + statusId));
+  const idTail = String(statusId).slice(-6);
+  const baseName = ym + '-X推文-' + authorHandle + '-' + snippet + '-' + idTail;
+
+  const blocks = [];
+  rawText.split(/\n{2,}/).forEach(function (para) {
+    const clean = para.trim();
+    if (clean) blocks.push({ type: 'p', text: clean });
+  });
+
+  if (Array.isArray(data.media_extended) && data.media_extended.length > 0) {
+    data.media_extended.forEach(function (m) {
+      if (!m) return;
+      const mType = String(m.type || '').toLowerCase();
+      if (mType === 'image' || mType === 'photo') {
+        if (m.url) blocks.push({ type: 'img', url: m.url, alt: m.altText || '推文配图' });
+      } else if (mType === 'video' || mType === 'gif') {
+        if (m.thumbnail_url) blocks.push({ type: 'img', url: m.thumbnail_url, alt: '视频封面' });
+        if (m.url) blocks.push({ type: 'video', url: m.url });
+      } else if (m.url) {
+        blocks.push({ type: 'img', url: m.url, alt: m.altText || '推文配图' });
+      }
+    });
+  } else if (Array.isArray(data.mediaURLs) && data.mediaURLs.length > 0) {
+    data.mediaURLs.forEach(function (u) {
+      if (!u) return;
+      if (/video\.twimg\.com|\.(?:mp4|m3u8)(?:\?|$)/i.test(String(u))) {
+        blocks.push({ type: 'video', url: u });
+      } else {
+        blocks.push({ type: 'img', url: u, alt: '推文配图' });
+      }
+    });
+  }
+
+  if (data.qrt && data.qrt.text) {
+    blocks.push({
+      type: 'quote',
+      text: '引用 @' + (data.qrt.user_screen_name || 'unknown') + '：\n' + data.qrt.text,
+    });
+  }
+
+  if (blocks.length === 0) {
+    return { ok: false, reason: 'vxtwitter 返回空正文' };
+  }
+
+  return {
+    ok: true,
+    parsed: {
+      kind: 'x_tweet',
+      parserEngine: 'vxtwitter',
+      statusId: statusId,
+      baseName: baseName,
+      displayTitle: authorName + ' (@' + authorHandle + ')',
+      author: authorName + ' (@' + authorHandle + ')',
+      sourceUrl: originalUrl,
+      savedDate: today,
+      note: userNote,
+      coverUrl: '',
+      blocks: blocks,
+      tags: ['clipper', 'x-tweet'],
+    },
   };
 }
 
@@ -999,45 +1213,252 @@ function appendToIndexFile_(targetFolder, savedDate, relPath, tags, summaryTitle
   }
 }
 
-/* ==================== 解析器 B：普通公开网页 → 统一 IR ==================== */
+/* ==================== 灵感速记入口（mode="memo" / 纯文本零外发直写 03_思考与成品库） ==================== */
 
-function parseGeneralWebpage_(url, userNote) {
-  const jinaUrl = 'https://r.jina.ai/' + url;
+function normalizeMemoTags_(rawTags) {
+  let list = [];
+  if (Array.isArray(rawTags)) {
+    list = rawTags;
+  } else if (typeof rawTags === 'string' && rawTags.trim()) {
+    list = rawTags.split(/[\s,，、;；]+/);
+  }
+  const seen = {};
+  const result = [];
+  for (let i = 0; i < list.length; i++) {
+    const clean = String(list[i] || '')
+      .replace(/^#+/, '')
+      .replace(/[\r\n#]+/g, '')
+      .trim();
+    if (!clean || seen[clean]) continue;
+    seen[clean] = true;
+    result.push('#' + clean);
+  }
+  return result;
+}
+
+function extractMemoPayload_(payload, isExplicitMemo) {
+  const p = payload || {};
+  const candidates = [p.text, p.memo, p.content, p.url];
+  let primary = '';
+  for (let i = 0; i < candidates.length; i++) {
+    if (candidates[i] !== undefined && candidates[i] !== null) {
+      const s = String(candidates[i]).trim();
+      if (s) {
+        primary = s;
+        break;
+      }
+    }
+  }
+
+  let extraNote = p.note !== undefined && p.note !== null ? String(p.note).trim() : '';
+  if (!primary && extraNote) {
+    primary = extraNote;
+    extraNote = '';
+  } else if (primary && extraNote && primary === extraNote) {
+    extraNote = '';
+  }
+
+  // 非显式 memo 模式下若未提供任何文本，直接返回空
+  if (!primary && !isExplicitMemo) {
+    return { text: '', note: '', tags: [] };
+  }
+
+  const maxChars = CONFIG.MAX_MEMO_CHARS || 20000;
+  let normalized = primary.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (normalized.length > maxChars) {
+    normalized = normalized.slice(0, maxChars).trimEnd() + '\n\n[提示] 灵感速记超过 ' + maxChars + ' 字符上限已截断。';
+  }
+
+  return {
+    text: normalized,
+    note: extraNote.replace(/\r\n/g, '\n').trim(),
+    tags: normalizeMemoTags_(p.tags),
+  };
+}
+
+function appendMemoToDrive_(memoText, memoNote, memoTags) {
+  const memoFolder = resolveMemoFolder_();
+  const tz = CONFIG.TIMEZONE || Session.getScriptTimeZone();
+  const now = new Date();
+  const ym = Utilities.formatDate(now, tz, 'yyyy-MM');
+  const timestamp = Utilities.formatDate(now, tz, 'yyyy-MM-dd HH:mm');
+  const suffix = CONFIG.MEMO_FILE_SUFFIX || '-灵感速记.md';
+  const fileName = ym + suffix;
+
+  const header =
+    '---\n' +
+    'title: ' + yamlEscape_(ym + ' 灵感速记') + '\n' +
+    'kind: "memo"\n' +
+    'month: ' + yamlEscape_(ym) + '\n' +
+    'tags: [memo, thoughts, personal-voice]\n' +
+    '---\n\n' +
+    '# ' + ym + ' 灵感速记\n\n' +
+    '> 手机语音/文字闪念自动静默收口于此（`' +
+    (CONFIG.PARENT_FOLDER_NAME || '00_AI_工作台') +
+    '/' +
+    memoFolder.getName() +
+    '/`），供工作流 2 提取个人观点 Delta 与工作流 5 周日记忆蒸馏自动引用。\n';
+
+  const tagsSuffix = memoTags && memoTags.length > 0 ? ' · ' + memoTags.join(' ') : '';
+  const entryLines = ['### ' + timestamp + tagsSuffix, '', memoText];
+  if (memoNote) {
+    entryLines.push('', '> 备注：' + memoNote.replace(/\n+/g, ' '));
+  }
+  const entryBlock = entryLines.join('\n');
+
+  const iter = memoFolder.getFilesByName(fileName);
+  const existingFile = iter.hasNext() ? iter.next() : null;
+  const current = existingFile ? readDriveTextFile_(existingFile) : '';
+
+  const firstLine = memoText.split('\n')[0].trim();
+  const preview = firstLine.length > 36 ? firstLine.slice(0, 36) + '…' : firstLine;
+
+  // 同分钟内 iOS 弱网重试幂等保护：仅当文件末尾已是完全相同的同时间戳条目时跳过重复追加
+  if (existingFile && current.trimEnd().endsWith(entryBlock.trimEnd())) {
+    return {
+      ok: true,
+      mode: 'memo_duplicate_skipped',
+      outputMode: 'memo',
+      title: fileName,
+      fileName: fileName,
+      timestamp: timestamp,
+      notifyTitle: 'ℹ️ 灵感已保存（跳过重复提交）',
+      notifyBody: preview + '（' + fileName + '）',
+      folder: memoFolder.getName(),
+      docUrl: '',
+      mdUrl: existingFile.getUrl(),
+      imagesInserted: 0,
+      assetsSaved: 0,
+    };
+  }
+
+  const base = current.trim() ? current.trimEnd() : header.trimEnd();
+  const nextContent = base + '\n\n' + entryBlock + '\n';
+
+  let savedFile;
+  if (existingFile && existingFile.setContent) {
+    existingFile.setContent(nextContent);
+    savedFile = existingFile;
+  } else {
+    savedFile = memoFolder.createFile(fileName, nextContent, MimeType.PLAIN_TEXT);
+  }
+
+  return {
+    ok: true,
+    mode: 'memo_saved',
+    outputMode: 'memo',
+    title: fileName,
+    fileName: fileName,
+    timestamp: timestamp,
+    notifyTitle: '💡 灵感已存入 ' + memoFolder.getName(),
+    notifyBody: preview + '（' + fileName + '）',
+    folder: memoFolder.getName(),
+    docUrl: '',
+    mdUrl: savedFile.getUrl(),
+    imagesInserted: 0,
+    assetsSaved: 0,
+  };
+}
+
+/* ==================== 解析器 B：普通公开网页双源高可用容灾（defuddle.md + r.jina.ai）→ 统一 IR ==================== */
+
+function unquoteYamlScalar_(val) {
+  const s = String(val || '').trim();
+  if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
+    return s.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+  }
+  if (s.length >= 2 && s.charAt(0) === "'" && s.charAt(s.length - 1) === "'") {
+    return s.slice(1, -1).replace(/''/g, "'").trim();
+  }
+  return s;
+}
+
+function parseYamlFrontmatter_(rawText) {
+  const text = String(rawText || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  const m = text.match(/^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/);
+  if (!m || !/^[A-Za-z0-9_-]+\s*:/m.test(m[1])) {
+    return { meta: {}, body: text.trim() };
+  }
+  const meta = {};
+  m[1].split('\n').forEach(function (line) {
+    const kv = line.match(/^([A-Za-z0-9_-]+)\s*:\s*(.*)$/);
+    if (kv) {
+      meta[kv[1].toLowerCase()] = unquoteYamlScalar_(kv[2]);
+    }
+  });
+  return { meta: meta, body: text.slice(m[0].length).trim() };
+}
+
+function isHtmlErrorDocument_(body) {
+  const s = String(body || '').trim();
+  return /^<(?:!doctype\s+html|html)\b/i.test(s);
+}
+
+function fetchWebpageViaDefuddle_(url) {
+  const defuddleUrl = 'https://defuddle.md/' + url;
   const headers = {
-    'Accept': 'text/plain',
+    Accept: 'text/markdown, text/plain;q=0.9',
     'User-Agent': USER_AGENT_,
   };
-  if (CONFIG.JINA_API_KEY) {
-    headers['Authorization'] = 'Bearer ' + CONFIG.JINA_API_KEY;
+  if (CONFIG.DEFUDDLE_API_KEY) {
+    headers['Authorization'] = 'Bearer ' + CONFIG.DEFUDDLE_API_KEY;
   }
 
-  const resp = fetchWithRetry_(jinaUrl, {
-    method: 'get',
-    muteHttpExceptions: true,
-    headers: headers,
-  });
+  let resp;
+  try {
+    resp = fetchWithRetry_(
+      defuddleUrl,
+      {
+        method: 'get',
+        muteHttpExceptions: true,
+        headers: headers,
+      },
+      { maxAttempts: 2, retry429: false }
+    );
+  } catch (err) {
+    return { ok: false, reason: 'defuddle 网络异常: ' + (err && err.message ? err.message : String(err)) };
+  }
 
   const code = resp.getResponseCode();
-  if (code === 429) {
-    throw new Error('r.jina.ai 触发匿名限流（HTTP 429），可稍后再试或在 CONFIG.JINA_API_KEY 填入免费 Key');
-  }
   if (code !== 200) {
-    throw new Error('网页正文提取失败（HTTP ' + code + '），可能是登录墙或反爬页面');
+    return { ok: false, reason: 'defuddle HTTP ' + code };
   }
 
-  const md = resp.getContentText('UTF-8');
-  const titleMatch = md.match(/^Title:\s*(.+)$/m);
-  const rawTitle = titleMatch ? titleMatch[1].trim() : extractDomain_(url);
-  const cleanTitle = sanitizeTitle_(rawTitle);
+  const raw = resp.getContentText('UTF-8');
+  const fm = parseYamlFrontmatter_(raw);
+  let contentBody = fm.body;
+  if (!contentBody) {
+    return { ok: false, reason: 'defuddle 返回空正文' };
+  }
+  if (isHtmlErrorDocument_(contentBody)) {
+    return { ok: false, reason: 'defuddle 返回非正文 HTML' };
+  }
 
-  const tz = CONFIG.TIMEZONE || Session.getScriptTimeZone();
-  const ym = Utilities.formatDate(new Date(), tz, 'yyyy-MM');
-  const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
-  const baseName = ym + '-网页-' + cleanTitle;
+  let rawTitle = fm.meta.title || '';
+  const bodyLines = contentBody.split('\n');
+  let firstNonEmptyIdx = -1;
+  for (let i = 0; i < bodyLines.length; i++) {
+    if (bodyLines[i].trim()) {
+      firstNonEmptyIdx = i;
+      break;
+    }
+  }
+  if (firstNonEmptyIdx >= 0 && bodyLines[firstNonEmptyIdx].trim().startsWith('# ')) {
+    const h1Title = bodyLines[firstNonEmptyIdx].trim().slice(2).trim();
+    if (!rawTitle && h1Title) {
+      rawTitle = h1Title;
+    }
+    // 避免与顶层渲染的 `# displayTitle` 产生重复一级标题
+    if (rawTitle && h1Title && h1Title.toLowerCase() === rawTitle.toLowerCase()) {
+      bodyLines.splice(firstNonEmptyIdx, 1);
+      contentBody = bodyLines.join('\n').trim();
+    }
+  }
 
-  const marker = 'Markdown Content:';
-  const idx = md.indexOf(marker);
-  let contentBody = idx >= 0 ? md.slice(idx + marker.length).trim() : md.trim();
+  if (!contentBody) {
+    return { ok: false, reason: 'defuddle 仅含标题无正文' };
+  }
+
   let truncated = false;
   if (contentBody.length > CONFIG.MAX_TEXT_CHARS) {
     contentBody = contentBody.slice(0, CONFIG.MAX_TEXT_CHARS);
@@ -1045,7 +1466,135 @@ function parseGeneralWebpage_(url, userNote) {
   }
 
   const blocks = parseSimpleMarkdownToBlocks_(contentBody);
-  if (truncated) {
+  if (blocks.length === 0) {
+    return { ok: false, reason: 'defuddle 正文解析为空' };
+  }
+
+  return {
+    ok: true,
+    engine: 'defuddle',
+    rawTitle: rawTitle || extractDomain_(url),
+    author: fm.meta.author || extractDomain_(url),
+    blocks: blocks,
+    truncated: truncated,
+  };
+}
+
+function fetchWebpageViaJina_(url) {
+  const jinaUrl = 'https://r.jina.ai/' + url;
+  const headers = {
+    Accept: 'text/plain',
+    'User-Agent': USER_AGENT_,
+  };
+  if (CONFIG.JINA_API_KEY) {
+    headers['Authorization'] = 'Bearer ' + CONFIG.JINA_API_KEY;
+  }
+
+  let resp;
+  try {
+    resp = fetchWithRetry_(
+      jinaUrl,
+      {
+        method: 'get',
+        muteHttpExceptions: true,
+        headers: headers,
+      },
+      { maxAttempts: 2, retry429: false }
+    );
+  } catch (err) {
+    return { ok: false, reason: 'jina 网络异常: ' + (err && err.message ? err.message : String(err)) };
+  }
+
+  const code = resp.getResponseCode();
+  if (code !== 200) {
+    return { ok: false, reason: 'jina HTTP ' + code };
+  }
+
+  const md = String(resp.getContentText('UTF-8') || '').replace(/\r\n/g, '\n');
+  const titleMatch = md.match(/^Title:\s*(.+)$/m);
+  let rawTitle = titleMatch ? titleMatch[1].trim() : '';
+
+  const marker = 'Markdown Content:';
+  const idx = md.indexOf(marker);
+  let contentBody = idx >= 0 ? md.slice(idx + marker.length).trim() : md.trim();
+  if (!contentBody) {
+    return { ok: false, reason: 'jina 返回空正文' };
+  }
+  if (isHtmlErrorDocument_(contentBody)) {
+    return { ok: false, reason: 'jina 返回非正文 HTML' };
+  }
+
+  if (!rawTitle) {
+    const h1Match = contentBody.match(/^#\s+(.+)$/m);
+    if (h1Match) rawTitle = h1Match[1].trim();
+  }
+
+  let truncated = false;
+  if (contentBody.length > CONFIG.MAX_TEXT_CHARS) {
+    contentBody = contentBody.slice(0, CONFIG.MAX_TEXT_CHARS);
+    truncated = true;
+  }
+
+  const blocks = parseSimpleMarkdownToBlocks_(contentBody);
+  if (blocks.length === 0) {
+    return { ok: false, reason: 'jina 正文解析为空' };
+  }
+
+  return {
+    ok: true,
+    engine: 'jina',
+    rawTitle: rawTitle || extractDomain_(url),
+    author: extractDomain_(url),
+    blocks: blocks,
+    truncated: truncated,
+  };
+}
+
+function parseGeneralWebpage_(url, userNote) {
+  const order =
+    Array.isArray(CONFIG.WEBPAGE_PARSER_ORDER) && CONFIG.WEBPAGE_PARSER_ORDER.length > 0
+      ? CONFIG.WEBPAGE_PARSER_ORDER
+      : ['defuddle', 'jina'];
+  const failReasons = [];
+  let winner = null;
+
+  for (let i = 0; i < order.length; i++) {
+    const eng = String(order[i] || '').toLowerCase().trim();
+    let res = null;
+    if (eng === 'defuddle') {
+      res = fetchWebpageViaDefuddle_(url);
+    } else if (eng === 'jina') {
+      res = fetchWebpageViaJina_(url);
+    } else {
+      continue;
+    }
+    if (res && res.ok) {
+      winner = res;
+      break;
+    }
+    failReasons.push((res && res.reason) || eng + ' 解析失败');
+  }
+
+  // 双引擎全失败：优雅降级落入 02_个人知识池/_inbox_urls.md，绝不丢链
+  if (!winner) {
+    return {
+      kind: 'inbox_fallback',
+      platformLabel: '公开网页·待补抓',
+      displayTitle: extractDomain_(url),
+      fallbackReason: '双源解析失败（' + failReasons.join('；') + '），已自动转入待抓队列防丢链',
+    };
+  }
+
+  const rawTitle = winner.rawTitle || extractDomain_(url);
+  const cleanTitle = sanitizeTitle_(rawTitle);
+  const tz = CONFIG.TIMEZONE || Session.getScriptTimeZone();
+  const now = new Date();
+  const ym = Utilities.formatDate(now, tz, 'yyyy-MM');
+  const today = Utilities.formatDate(now, tz, 'yyyy-MM-dd');
+  const baseName = ym + '-网页-' + cleanTitle;
+
+  const blocks = winner.blocks.slice();
+  if (winner.truncated) {
     blocks.push({
       type: 'p',
       text: '[提示] 原网页超过 ' + CONFIG.MAX_TEXT_CHARS + ' 字符上限已截断，完整内容请查阅顶部原始链接。',
@@ -1054,9 +1603,10 @@ function parseGeneralWebpage_(url, userNote) {
 
   return {
     kind: 'webpage',
+    parserEngine: winner.engine,
     baseName: baseName,
     displayTitle: rawTitle,
-    author: extractDomain_(url),
+    author: winner.author || extractDomain_(url),
     sourceUrl: url,
     savedDate: today,
     note: userNote,
@@ -1436,13 +1986,16 @@ function validateImageBlob_(blob) {
   return { blob: blob, contentType: ct };
 }
 
-function fetchWithRetry_(url, options) {
-  const maxAttempts = 3;
+function fetchWithRetry_(url, options, retryOpts) {
+  const cfg = retryOpts || {};
+  const maxAttempts = cfg.maxAttempts || 3;
+  const retry429 = cfg.retry429 !== undefined ? cfg.retry429 : true;
   let lastResp = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     lastResp = UrlFetchApp.fetch(url, options);
     const code = lastResp.getResponseCode();
-    if (code !== 429 && code < 500) {
+    const shouldRetry = (code === 429 && retry429) || code >= 500;
+    if (!shouldRetry) {
       return lastResp;
     }
     if (attempt < maxAttempts && typeof Utilities !== 'undefined' && Utilities.sleep) {
@@ -1839,22 +2392,25 @@ function assertPublicSafeUrl_(url) {
   assertNoSensitiveQuery_(url);
 }
 
+function resolveWorkbenchFolder_() {
+  const root = DriveApp.getRootFolder();
+  const parents = root.getFoldersByName(CONFIG.PARENT_FOLDER_NAME);
+  if (parents.hasNext()) {
+    return parents.next();
+  }
+  if (CONFIG.AUTO_CREATE_FOLDER) {
+    return root.createFolder(CONFIG.PARENT_FOLDER_NAME);
+  }
+  throw new Error(
+    '云盘根目录找不到文件夹：' + CONFIG.PARENT_FOLDER_NAME + '，请先运行初始化或在 CONFIG.TARGET_FOLDER_ID 填入目标文件夹 ID'
+  );
+}
+
 function resolveTargetFolder_() {
   if (CONFIG.TARGET_FOLDER_ID) {
     return DriveApp.getFolderById(CONFIG.TARGET_FOLDER_ID);
   }
-  const root = DriveApp.getRootFolder();
-  const parents = root.getFoldersByName(CONFIG.PARENT_FOLDER_NAME);
-  let workbench;
-  if (parents.hasNext()) {
-    workbench = parents.next();
-  } else if (CONFIG.AUTO_CREATE_FOLDER) {
-    workbench = root.createFolder(CONFIG.PARENT_FOLDER_NAME);
-  } else {
-    throw new Error(
-      '云盘根目录找不到文件夹：' + CONFIG.PARENT_FOLDER_NAME + '，请先运行初始化或在 CONFIG.TARGET_FOLDER_ID 填入目标文件夹 ID'
-    );
-  }
+  const workbench = resolveWorkbenchFolder_();
   const targets = workbench.getFoldersByName(CONFIG.TARGET_FOLDER_NAME);
   if (targets.hasNext()) {
     return targets.next();
@@ -1863,6 +2419,22 @@ function resolveTargetFolder_() {
     return workbench.createFolder(CONFIG.TARGET_FOLDER_NAME);
   }
   throw new Error('在 ' + CONFIG.PARENT_FOLDER_NAME + ' 下找不到子目录：' + CONFIG.TARGET_FOLDER_NAME);
+}
+
+function resolveMemoFolder_() {
+  if (CONFIG.MEMO_FOLDER_ID) {
+    return DriveApp.getFolderById(CONFIG.MEMO_FOLDER_ID);
+  }
+  const workbench = resolveWorkbenchFolder_();
+  const memoDirName = CONFIG.MEMO_FOLDER_NAME || '03_思考与成品库';
+  const targets = workbench.getFoldersByName(memoDirName);
+  if (targets.hasNext()) {
+    return targets.next();
+  }
+  if (CONFIG.AUTO_CREATE_FOLDER) {
+    return workbench.createFolder(memoDirName);
+  }
+  throw new Error('在 ' + CONFIG.PARENT_FOLDER_NAME + ' 下找不到子目录：' + memoDirName);
 }
 
 function getEffectiveSecretToken_() {
@@ -1888,7 +2460,7 @@ function errorResponse_(msg) {
 
 function normalizeOutputMode_(raw) {
   const v = String(raw || 'markdown').toLowerCase().trim();
-  if (v === 'gdoc' || v === 'markdown' || v === 'both' || v === 'inbox') return v;
+  if (v === 'gdoc' || v === 'markdown' || v === 'both' || v === 'inbox' || v === 'memo') return v;
   return 'markdown';
 }
 
