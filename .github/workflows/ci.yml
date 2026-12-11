@@ -7,8 +7,18 @@ on:
     branches: [main]
 
 jobs:
-  test-and-hygiene:
-    runs-on: ubuntu-latest
+  test-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: '3.9'
+          - os: ubuntu-latest
+            python-version: '3.11'
+          - os: windows-latest
+            python-version: '3.11'
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -18,14 +28,32 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Run iOS Clipper regression tests
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run iOS Clipper regression tests (Node)
         run: node --test tests/ios_clipper.test.mjs
 
-      - name: Verify SKILL.md structure & version metadata
+      - name: Run deterministic scripts tests (Python)
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify SKILL.md, scripts/, and references/ structure
         run: |
           test -f SKILL.md
           test -f references/guardrails.md
           test -f references/video-script-guide.md
+          test -f scripts/doctor.py
+          test -f scripts/scan_vault.py
+          test -f scripts/lint_manual.py
+          test -f scripts/plan_rename.py
           grep -q "^name: google-private-cloud$" SKILL.md
           grep -q "^version: " SKILL.md
 

@@ -39,6 +39,13 @@ function createMockGasEnv(options = {}) {
       getId: () => id,
       getName: () => file.name,
       getUrl: () => `https://drive.google.com/file/d/${id}/view`,
+      getBlob: () => ({
+        getDataAsString: () => String(file.content || ''),
+      }),
+      setContent: (newContent) => {
+        file.content = String(newContent || '');
+        return file;
+      },
       isTrashed: () => file.trashed,
       setTrashed: (v) => {
         file.trashed = Boolean(v);
@@ -162,7 +169,12 @@ function createMockGasEnv(options = {}) {
       getScriptProperties: () => ({
         getProperty: (k) => (Object.prototype.hasOwnProperty.call(props, k) ? props[k] : null),
         setProperty: (k, v) => {
-          props[k] = String(v);
+          const strVal = String(v);
+          // Enforce real Google Apps Script 9KB per-property hard ceiling!
+          if (Buffer.byteLength(strVal, 'utf8') > 9216) {
+            throw new Error('Property value exceeds GAS 9KB limit: ' + Buffer.byteLength(strVal, 'utf8'));
+          }
+          props[k] = strVal;
         },
       }),
     },
@@ -582,4 +594,280 @@ test('11. Orphan assets subfolder is trashed on .md createFile failure and fetch
   const resp = retryEnv.sandbox.fetchWithRetry_('https://example.com/retry', { muteHttpExceptions: true });
   assert.equal(resp.getResponseCode(), 200);
   assert.equal(attempts, 2);
+});
+
+test('12. YouTube defaults to fast oEmbed inbox queue; opt-in YOUTUBE_INLINE_CAPTIONS extracts json3 + yt:<id> dedupe + optional _INDEX.md', () => {
+  // 1) Default YOUTUBE_INLINE_CAPTIONS=false -> 1s oEmbed into _inbox_urls.md (never touches watch?v=)
+  const fastEnv = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url, _o, { makeResponse }) => {
+      if (url.includes('watch?v=')) throw new Error('Default mode must not crawl watch?v=');
+      if (url.includes('youtube.com/oembed')) {
+        return makeResponse(200, { title: 'Fast Queued YouTube Talk', author_name: 'Host' });
+      }
+      return makeResponse(404);
+    },
+  });
+  const fastRes = fastEnv.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://youtu.be/FastVid1234' }) } })
+    .json();
+  assert.equal(fastRes.ok, true);
+  assert.equal(fastRes.mode, 'inbox_queued');
+
+  // 2) Opt-in YOUTUBE_INLINE_CAPTIONS=true + UPDATE_INDEX=true -> extracts json3 & updates _INDEX.md
+  const playerResp = {
+    videoDetails: {
+      title: 'How to Build a Personal AI Engine',
+      author: 'TechChannel',
+      shortDescription: 'Deep dive into open file streams.',
+    },
+    captions: {
+      playerCaptionsTracklistRenderer: {
+        captionTracks: [
+          { languageCode: 'en', kind: 'asr', baseUrl: 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en&signature=abc' },
+          { languageCode: 'zh-Hans', baseUrl: 'https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=zh-Hans&signature=xyz' },
+        ],
+      },
+    },
+  };
+  const ytHtml = '<html><script>var ytInitialPlayerResponse = ' + JSON.stringify(playerResp) + ';</script></html>';
+  const json3Body = JSON.stringify({
+    events: [
+      { tStartMs: 0, segs: [{ utf8: '大家好，今天聊聊开放文件流。' }] },
+      { tStartMs: 50000, segs: [{ utf8: '第二段核心原则是模型可替换。' }] },
+    ],
+  });
+
+  const env = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url, _o, { makeResponse }) => {
+      if (url.startsWith('https://www.youtube.com/watch?v=dQw4w9WgXcQ')) return makeResponse(200, ytHtml);
+      if (url.startsWith('https://www.youtube.com/api/timedtext') && url.includes('lang=zh-Hans')) {
+        return makeResponse(200, json3Body);
+      }
+      return makeResponse(404);
+    },
+  });
+  vm.runInContext('CONFIG.YOUTUBE_INLINE_CAPTIONS = true; CONFIG.UPDATE_INDEX = true;', env.sandbox);
+
+  const r1 = env.sandbox
+    .doPost({
+      postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://youtu.be/dQw4w9WgXcQ?t=12' }) },
+    })
+    .json();
+  assert.equal(r1.ok, true);
+  assert.equal(r1.mode, 'youtube_transcript');
+
+  const mdFile = [...env.filesById.values()].find((f) => f.name.endsWith('.md') && !f.name.startsWith('_'));
+  assert.ok(mdFile.content.includes('[00:00] 大家好，今天聊聊开放文件流。'));
+  assert.ok(mdFile.content.includes('[00:50] 第二段核心原则是模型可替换。'));
+
+  const idxFile = [...env.filesById.values()].find((f) => f.name === '_INDEX.md');
+  assert.ok(idxFile && idxFile.content.includes(mdFile.name));
+
+  // Re-clip via full watch URL -> deduped via yt:dQw4w9WgXcQ
+  const r2 = env.sandbox
+    .doPost({
+      postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' }) },
+    })
+    .json();
+  assert.equal(r2.ok, true);
+  assert.equal(r2.mode, 'duplicate_skipped');
+});
+
+test('13. Opt-in YouTube XML caption fallback decodes entities safely and blocks spoofed timedtext origin', () => {
+  const xmlTracks = {
+    videoDetails: { title: 'XML Subtitle Test', author: 'Creator' },
+    captions: {
+      playerCaptionsTracklistRenderer: {
+        captionTracks: [
+          { languageCode: 'en', baseUrl: 'https://www.youtube.com/api/timedtext?v=AbCdEfGhIjK&lang=en&fmt=srv1' },
+        ],
+      },
+    },
+  };
+  const xmlBody = '<transcript><text start="2.5">Hello &amp;amp; &lt;tag&gt;</text><text start="60.0">Second minute</text></transcript>';
+  const env = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url, _o, { makeResponse }) => {
+      if (url.includes('watch?v=AbCdEfGhIjK')) {
+        return makeResponse(200, 'var ytInitialPlayerResponse = ' + JSON.stringify(xmlTracks) + ';');
+      }
+      if (url.includes('timedtext')) return makeResponse(200, xmlBody);
+      return makeResponse(404);
+    },
+  });
+  vm.runInContext('CONFIG.YOUTUBE_INLINE_CAPTIONS = true;', env.sandbox);
+  const res = env.sandbox
+    .doPost({
+      postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://www.youtube.com/shorts/AbCdEfGhIjK' }) },
+    })
+    .json();
+  assert.equal(res.ok, true);
+  assert.equal(res.mode, 'youtube_transcript');
+  const mdFile = [...env.filesById.values()].find((f) => f.name.endsWith('.md') && !f.name.startsWith('_'));
+  // &amp; decoded LAST -> "&amp;amp;" becomes "&amp;" (no double-unescape)
+  assert.ok(mdFile.content.includes('[00:02] Hello &amp; <tag>'));
+
+  // Spoofed non-youtube timedtext host -> must NOT fetch evil host, falls back to inbox
+  const evilFetched = [];
+  const spoofEnv = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url, _o, { makeResponse }) => {
+      if (url.includes('evil.example')) evilFetched.push(url);
+      if (url.includes('watch?v=ZzYyXxWwVvU')) {
+        return makeResponse(
+          200,
+          'var ytInitialPlayerResponse = ' +
+            JSON.stringify({
+              videoDetails: { title: 'Spoofed Video' },
+              captions: {
+                playerCaptionsTracklistRenderer: {
+                  captionTracks: [{ languageCode: 'en', baseUrl: 'https://evil.example/api/timedtext?v=1' }],
+                },
+              },
+            }) +
+            ';'
+        );
+      }
+      return makeResponse(404);
+    },
+  });
+  vm.runInContext('CONFIG.YOUTUBE_INLINE_CAPTIONS = true;', spoofEnv.sandbox);
+  const spoofRes = spoofEnv.sandbox
+    .doPost({
+      postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://youtu.be/ZzYyXxWwVvU' }) },
+    })
+    .json();
+  assert.equal(evilFetched.length, 0, 'Must never fetch non-YouTube timedtext host');
+  assert.equal(spoofRes.ok, true);
+  assert.equal(spoofRes.mode, 'inbox_queued');
+});
+
+test('14. Glued Chinese Douyin/XHS share copy extracts clean ASCII URL + exact inbox dedupe (no prefix collision & re-queue after [x])', () => {
+  const env = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url) => {
+      throw new Error('Should NOT crawl walled-garden URL: ' + url);
+    },
+  });
+
+  // Glued Chinese text with NO space after URL + query token (must NOT be rejected for local inbox)
+  const r1 = env.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          url: '9.45 复制打开抖音 https://v.douyin.com/demo12345/复制此链接打开抖音',
+        }),
+      },
+    })
+    .json();
+  assert.equal(r1.ok, true);
+  assert.equal(r1.mode, 'inbox_queued');
+
+  // Shorter prefix URL demo123 MUST NOT collide with demo12345!
+  const r2 = env.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          url: 'https://v.douyin.com/demo123/?token=local_only_ok',
+        }),
+      },
+    })
+    .json();
+  assert.equal(r2.ok, true);
+  assert.equal(r2.mode, 'inbox_queued');
+
+  const inbox = [...env.filesById.values()].find((f) => f.name === '_inbox_urls.md');
+  assert.ok(inbox.content.includes('https://v.douyin.com/demo12345/'));
+  assert.ok(!inbox.content.includes('复制此链接'));
+
+  // Exact duplicate while unchecked [ ] -> skipped
+  const rDup = env.sandbox
+    .doPost({
+      postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://v.douyin.com/demo12345/' }) },
+    })
+    .json();
+  assert.equal(rDup.mode, 'inbox_duplicate_skipped');
+
+  // Mark line [x] consumed -> re-queuing is now permitted!
+  inbox.setContent(inbox.content.replace('- [ ] ', '- [x] '));
+  const rRequeue = env.sandbox
+    .doPost({
+      postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://v.douyin.com/demo12345/' }) },
+    })
+    .json();
+  assert.equal(rRequeue.mode, 'inbox_queued');
+});
+
+test('15. ScriptProperties stays strictly under 9KB across 90+ clips & single-image network exception degrades safely', () => {
+  const env = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+  });
+  for (let i = 0; i < 95; i++) {
+    env.sandbox.recordSeenEntry_('x:' + (100000000 + i), {
+      title: '超长测试标题用于检验九千字节硬上限淘汰机制-' + i,
+      docId: 'doc_' + i,
+      mdId: 'md_' + i,
+    });
+  }
+  const stored = env.props.CLIPPER_SEEN_INDEX_V1;
+  assert.ok(stored, 'Seen index must be persisted without exceeding 9KB');
+  assert.ok(Buffer.byteLength(stored, 'utf8') <= 7800, 'Serialized index must stay under 7800 bytes');
+
+  // Single-image fetch exception must NOT crash entire clip
+  const errImgEnv = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url, _o, { makeResponse }) => {
+      if (url.includes('api.fxtwitter.com')) return makeResponse(200, sampleXArticlePayload('图片超时容错测试', '888777666'));
+      throw new Error('Simulated DNS/TLS timeout');
+    },
+  });
+  const res = errImgEnv.sandbox
+    .doPost({
+      postData: {
+        contents: JSON.stringify({
+          token: 'tok123',
+          url: 'https://x.com/KobinFlow/status/888777666',
+          mode: 'markdown',
+          imageMode: 'drive_assets',
+        }),
+      },
+    })
+    .json();
+  assert.equal(res.ok, true);
+  assert.equal(res.assetsSaved, 0);
+});
+
+test('16. Hardened SSRF (trailing dot, decimal/short IP, expanded IPv6) + t.co HTML meta-refresh + Zhihu/Weibo inbox', () => {
+  const env = createMockGasEnv({
+    initialProps: { CLIPPER_SECRET_TOKEN: 'tok123' },
+    fetchHandler: (url, _o, { makeResponse }) => {
+      if (url === 'https://t.co/meta123') {
+        return makeResponse(200, '<html><meta http-equiv="refresh" content="0;URL=https://zhuanlan.zhihu.com/p/12345"></html>');
+      }
+      return makeResponse(404);
+    },
+  });
+
+  for (const bad of [
+    'http://localhost./secret',
+    'https://docs.google.com./document/d/1',
+    'http://2130706433/admin',
+    'http://127.1/admin',
+    'http://[0:0:0:0:0:0:0:1]/admin',
+  ]) {
+    assert.throws(() => env.sandbox.assertPublicSafeUrl_(bad), `Expected SSRF block for ${bad}`);
+  }
+
+  // t.co 200 meta-refresh expands to Zhihu -> routed directly into _inbox_urls.md!
+  const r = env.sandbox
+    .doPost({ postData: { contents: JSON.stringify({ token: 'tok123', url: 'https://t.co/meta123' }) } })
+    .json();
+  assert.equal(r.ok, true);
+  assert.equal(r.mode, 'inbox_queued');
+  const inbox = [...env.filesById.values()].find((f) => f.name === '_inbox_urls.md');
+  assert.ok(inbox.content.includes('[知乎]'));
 });

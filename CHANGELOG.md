@@ -2,6 +2,37 @@
 
 All notable changes to `google-private-cloud-skill` are documented here.
 
+## [1.3.2] - 2026-12-11
+
+### Retention Leap: Piggyback Heartbeat & 30-Second Rescue Mode (`SKILL.md` + `references/guardrails.md`)
+- Added piggyback freshness heartbeat at the end of Workflow 2 (zero interruption to drafting) with cross-session snooze persistence (`00_AI_工作台/.gpc_state.json` via `doctor.py --snooze-days 7`): gently offers a 90s distillation prompt when `00_我的个人说明书` is 8–14 days stale, and auto-degrades to a **30-second 1-fix rescue mode** when >14 days stale to eliminate broken-window churn.
+- Upgraded Morning Brief prompt card in `references/guardrails.md` with a Sunday-special footer that drafts 3 ready-to-paste evolution candidates automatically.
+- Added **Workflow 4B** in `SKILL.md` for structured batch consumption of `_inbox_urls.md` (`<=5` per batch, YAML frontmatter standard, `[!]` failure marking, graceful fallback when `Agent-Reach` / `yt-dlp` are absent).
+
+### Deterministic Zero-Dependency Engineering Scripts (`scripts/`)
+- All 4 scripts force UTF-8 stdio (`reconfigure(encoding="utf-8", errors="replace")`) for Windows compatibility, strictly target Python 3.8+ stdlib, and enforce deep ancestor privacy checks (`01_个人与家庭档案 in ws.parts` → hard `exit 2`).
+- Added `scripts/doctor.py` (Workflow 0 one-click traffic-light health check): verifies Skill installation layout (catches double-nested ZIP folders), enforces 3-state workspace isolation, persists/reads `.gpc_state.json` snooze state, checks `_INDEX.md` / `_inbox_urls.md` / `visuals/`, and outputs absolute sibling script commands.
+- Added `scripts/scan_vault.py`: DriveFS-safe Stage-1 metadata scanner (immediately short-circuits `>5MB` PDFs without opening to avoid streaming hydration; head-only 256KB probe for small PDFs plus `--no-probe-pdf`), flags `.gdoc` pointers and suspected scanned PDFs, same-source `.md` vs `.gdoc` dedupe, suffix-tolerant `.gdoc` index lookup, and atomic single-writer `--sync-index` (`os.replace`).
+- Added `scripts/lint_manual.py`: pre-write validator for `00_我的个人说明书` enforcing top `最后更新` date, privacy red-line statement, line-anchored `①②③` section order, dynamic `<=max_chars` budget (`+10%` soft limit), `【认知修正】` placement inside section ③, single-line & multi-line banned-word extraction (stripping trailing punctuation), and UTF-16 Emoji surrogate-pair warnings.
+- Added `scripts/plan_rename.py`: safe dry-run rename planner for Workflow 4 with `--topic` path-traversal sanitization, redundant date stripping, `--plan-json` user-confirmed mapping execution, POSIX atomic zero-overwrite rename (`os.link` + `os.unlink`), and strict refusal to locally rename `.gdoc` cloud pointers.
+
+### 30–90 Day Scale Infrastructure
+- Introduced single-writer incremental index `02_个人知识池/_INDEX.md` (maintained atomically by desktop `scan_vault.py --sync-index` to prevent Drive dual-writer conflict copies) to overcome 200+ doc blind-scanning and Drive API 100-item single-page truncation.
+- Routed Workflow 3 visual HTML/PNG artifacts into dedicated `03_思考与成品库/visuals/` directory.
+- Split Workflow 5 archive documents by calendar quarter (`历史归档_YYYY_Q[1-4]`, backward-compatible with legacy `历史归档`).
+
+### iOS Clipper v1.3.2 (`extras/ios-clipper/Code.gs` + `README.md`)
+- Added **`_inbox_urls.md` cross-platform capture queue** with exact unchecked-line (`- [ ]`) URL boundary dedupe: auto-detects WeChat / Xiaohongshu / Douyin / Bilibili / Zhihu / Weibo (or explicit `"mode":"inbox"`) and extracts clean ASCII URLs even from glued Chinese share copy (`https://v.douyin.com/xxx/复制此链接`).
+- Added **YouTube fast `oEmbed` queueing** (`YOUTUBE_INLINE_CAPTIONS: false` default to avoid GAS datacenter BotGuard timeouts, plus opt-in `true` mode with `json3` + XML parsers and strict `youtube.com/api/timedtext` origin guard).
+- Hardened `ScriptProperties` dedupe index to stay strictly under Google Apps Script's **9KB single-value limit** (compact `{t, d, m, ts}` schema + `7800`-byte FIFO eviction).
+- Hardened SSRF & parsing: trailing-dot / decimal-IP / short-IP / expanded-IPv6 blocking, deferred sensitive-query checks so local `inbox` items are not rejected, `t.co` HTML `meta refresh` expansion, non-overlapping Markdown image regex (eliminating ReDoS), `try/catch` around single-image fallback fetch, `_v2` asset directory isolation, and proper `&amp;`-last HTML entity decoding.
+- Single-writer index default (`UPDATE_INDEX: false`, with `.gdoc`-aligned key if manually enabled) and 30-second shareable template instructions in `extras/ios-clipper/README.md`.
+
+### Tests & CI
+- Added zero-dependency Python unit test suite (`tests/test_scripts.py`, Python 3.8+ compatible) covering all 4 deterministic scripts, deep privacy blocking, snooze persistence, `>5MB` PDF zero-open guard, multi-line banned words, and `--topic` traversal prevention.
+- Expanded `tests/ios_clipper.test.mjs` with enforced 9KB `PropertiesService` cap, glued Chinese URLs, single-image timeout resilience, trailing-dot/short-IP SSRF, `t.co` meta-refresh, inbox boundary dedupe, and YouTube default/opt-in modes.
+- Upgraded `.github/workflows/ci.yml` with Linux (Python 3.9 & 3.11) + Windows (Python 3.11) + Node 20 regression matrix.
+
 ## [1.3.1] - 2026-12-11
 
 ### Video Script Mode Upgrade (`SKILL.md` + `references/video-script-guide.md`)

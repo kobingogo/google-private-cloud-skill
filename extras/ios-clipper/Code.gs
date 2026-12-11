@@ -1,14 +1,13 @@
 /**
- * Google AI Pro 私有云 · iOS 快捷指令一键剪藏器 v1.3.1
- * （零改代码自动生口令 + 并发锁 + 主键去重 + fetchAll 并发拉图 + 全链路 SSRF 门禁 + 三模式）
+ * Google AI Pro 私有云 · iOS 快捷指令一键剪藏器 v1.3.2
+ * （零改代码 + 并发锁 + 主键去重 + fetchAll 并发拉图 + YouTube 轻量字幕 + _inbox_urls.md 待抓队列 + _INDEX.md 自动索引）
  *
  * 支持：
  *   1. X 长文（X Articles，含 /status/ 与 /article/ 链接）与普通推文：通过免登录 api.fxtwitter.com 提取完整结构、代码块语言、封面与配图
- *   2. 普通公开博客 / 资讯网页：通过 r.jina.ai 提取去边栏纯净正文
- *   3. 三种落盘模式（CONFIG.OUTPUT_MODE）：
- *      - 'markdown' ：（默认·零冗余）直接在 02_个人知识池/ 生成带 YAML 头的标准 .md（Obsidian / Notion / Agent 直吃）
- *      - 'gdoc'     ：生成内嵌实图的原生 Google 文档（最配 Gemini Notebook / 手机 @Google 云端硬盘）
- *      - 'both'     ：一次分享同时保存原生 Google 文档（根目录）+ markdown/ 子目录同名 .md（全平台通吃）
+ *   2. YouTube 公开视频 / Shorts：零额外 Key 提取公开中/英字幕分段整理；遇无字幕或受限自动 oEmbed 取标题并优雅落入 _inbox_urls.md 待抓队列
+ *   3. 微信 / 小红书 / 抖音 / B 站等登录墙链接（或显式 mode="inbox"）：跳过必败爬虫，1 秒去重写入 02_个人知识池/_inbox_urls.md，回电脑交 Agent-Reach / yt-dlp 批抓
+ *   4. 普通公开博客 / 资讯网页：通过 r.jina.ai 提取去边栏纯净正文
+ *   5. 三种落盘模式（CONFIG.OUTPUT_MODE）：'markdown'（默认） | 'gdoc' | 'both'，成功写入后自动增量更新 02_个人知识池/_INDEX.md
  *
  * 极简部署（无需改代码）：
  *   1. 新建项目粘贴本文件 → 顶部函数下拉栏选 `initClipper` 点「运行」
@@ -63,12 +62,27 @@ const CONFIG = {
 
   // 单篇网页正文字符上限
   MAX_TEXT_CHARS: 80000,
+
+  // 【v1.3.2 新增】大库增量索引与跨平台待抓队列
+  // 默认 false（单写手架构）：避免与桌面 scan_vault.py --sync-index 双端并发覆写产生冲突副本；
+  // 若仅纯手机使用不跑桌面脚本，可手动改为 true。
+  UPDATE_INDEX: false,
+  INDEX_FILENAME: '_INDEX.md',
+  INBOX_FILENAME: '_inbox_urls.md',
+
+  // 【v1.3.2 新增】YouTube 处理策略：
+  //   false（默认·稳且快）→ 直接走 oEmbed 秒取标题写入 _inbox_urls.md，回电脑交 yt-dlp / NotebookLM 消化，避免 GAS 机房 IP 撞 BotGuard 耗光 iOS 超时
+  //   true （实验开关）    → 尝试在线抓取公开字幕，失败仍自动优雅降级进 _inbox_urls.md
+  YOUTUBE_INLINE_CAPTIONS: false,
+  YOUTUBE_SUBTITLE_LANGS: ['zh-Hans', 'zh-CN', 'zh', 'zh-Hant', 'en'],
 };
 
-const USER_AGENT_ = 'GoogleAppsScript-PrivateCloudClipper/1.3.1';
+const USER_AGENT_ = 'GoogleAppsScript-PrivateCloudClipper/1.3.2';
 const TOKEN_PROP_KEY_ = 'CLIPPER_SECRET_TOKEN';
 const SEEN_INDEX_PROP_KEY_ = 'CLIPPER_SEEN_INDEX_V1';
-const MAX_SEEN_INDEX_ENTRIES_ = 120;
+const MAX_SEEN_INDEX_ENTRIES_ = 80;
+// GAS ScriptProperties 单值硬上限 9KB；留足余量压在 7800 字节内防静默抛错冻结去重
+const MAX_SEEN_INDEX_BYTES_ = 7800;
 
 /**
  * 【推荐首次一键初始化】在顶部函数下拉栏选 `initClipper` 点「运行」：
@@ -183,12 +197,21 @@ function doPost(e) {
       return errorResponse_('未识别到有效链接（url 为空）');
     }
 
-    assertPublicSafeUrl_(rawUrl);
-    const resolvedUrl = expandShortUrlIfNeeded_(rawUrl);
-    assertPublicSafeUrl_(resolvedUrl);
-
     const outputMode = normalizeOutputMode_(payload.mode || CONFIG.OUTPUT_MODE);
     const mdImageMode = normalizeMdImageMode_(payload.imageMode || CONFIG.MD_IMAGE_MODE);
+
+    // 始终拦截内网/私网主机；仅对需要外发第三方解析的链接拦截敏感查询参数（不误杀直入本地 _inbox_urls.md 的链接）
+    assertPublicSafeHost_(rawUrl);
+    const preWalled = outputMode === 'inbox' || Boolean(detectInboxPlatform_(rawUrl));
+    let resolvedUrl = rawUrl;
+    if (!preWalled) {
+      resolvedUrl = expandShortUrlIfNeeded_(rawUrl);
+      assertPublicSafeHost_(resolvedUrl);
+      const postWalled = Boolean(detectInboxPlatform_(resolvedUrl));
+      if (!postWalled) {
+        assertNoSensitiveQuery_(resolvedUrl);
+      }
+    }
 
     if (typeof LockService !== 'undefined' && LockService.getScriptLock) {
       lock = LockService.getScriptLock();
@@ -233,6 +256,19 @@ function clipUrlToDrive_(url, userNote, outputMode, mdImageMode, startedAt) {
   const targetFolder = resolveTargetFolder_();
   const dedupeKey = computeSourceDedupeKey_(url);
 
+  // 0. 显式 inbox 模式或强登录墙平台（微信/小红书/抖音/B站）→ 1 秒直入 _inbox_urls.md 待抓队列
+  const walledPlatform = detectInboxPlatform_(url);
+  if (outputMode === 'inbox' || walledPlatform) {
+    return appendToInboxQueue_(
+      targetFolder,
+      url,
+      walledPlatform || '待抓网页',
+      '',
+      userNote,
+      dedupeKey
+    );
+  }
+
   // 1. 跨月/改标题主键去重（验证文件仍在云盘且未进回收站）
   if (CONFIG.DEDUPE_BY_NAME && dedupeKey) {
     const seen = lookupSeenEntry_(dedupeKey, outputMode);
@@ -254,6 +290,18 @@ function clipUrlToDrive_(url, userNote, outputMode, mdImageMode, startedAt) {
   }
 
   const parsed = parseSourceUrl_(url, userNote);
+  // 若解析器判定需要优雅降级进待抓队列（如 YouTube 无字幕或风控同意页），绝不丢链
+  if (parsed && parsed.kind === 'inbox_fallback') {
+    return appendToInboxQueue_(
+      targetFolder,
+      url,
+      parsed.platformLabel || 'YouTube·待补字幕',
+      parsed.displayTitle || '',
+      userNote || parsed.fallbackReason || '',
+      dedupeKey
+    );
+  }
+
   parsed.dedupeKey = dedupeKey;
   parsed.shortHash = shortHashHex_(dedupeKey || url);
 
@@ -300,6 +348,19 @@ function clipUrlToDrive_(url, userNote, outputMode, mdImageMode, startedAt) {
     });
   }
 
+  // 3. 可选增量同步 02_个人知识池/_INDEX.md（默认关闭由桌面单写手维护；开启时 gdoc 键补齐 .gdoc 后缀与桌面端一致）
+  if (!bothSkipped && CONFIG.UPDATE_INDEX) {
+    try {
+      const indexRelPath =
+        mdRes && !mdRes.skipped
+          ? (outputMode === 'both' && CONFIG.MD_SUBFOLDER_NAME ? CONFIG.MD_SUBFOLDER_NAME + '/' : '') + mdRes.title
+          : primaryTitle.endsWith('.gdoc')
+          ? primaryTitle
+          : primaryTitle + '.gdoc';
+      appendToIndexFile_(targetFolder, parsed.savedDate, indexRelPath, parsed.tags, parsed.displayTitle);
+    } catch (_) {}
+  }
+
   const notifyTitle = bothSkipped
     ? 'ℹ️ 已存在（跳过重复保存）'
     : '✅ 已静默存入 ' + targetFolder.getName();
@@ -342,6 +403,13 @@ function parseSourceUrl_(url, userNote) {
   if (/^https?:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\//i.test(url)) {
     throw new Error('暂仅支持包含 /status/数字ID 或 /article/数字ID 的公开推文或 X 长文链接，请点帖子「分享链接」后再试');
   }
+
+  // v1.3.2: YouTube 公开视频 / Shorts 轻量字幕提取（无字幕时自动降级进 _inbox_urls.md）
+  const ytId = extractYouTubeVideoId_(url);
+  if (ytId) {
+    return parseYouTubeUrl_(ytId, url, userNote);
+  }
+
   return parseGeneralWebpage_(url, userNote);
 }
 
@@ -505,6 +573,432 @@ function parseXStatus_(user, statusId, originalUrl, userNote) {
   };
 }
 
+/* ==================== 解析器 C：YouTube 轻量字幕 + _inbox_urls.md / _INDEX.md ==================== */
+
+function extractYouTubeVideoId_(url) {
+  const s = String(url || '');
+  const m1 = s.match(/^https?:\/\/(?:www\.|m\.)?youtube\.com\/watch\?(?:[^#]*&)?v=([A-Za-z0-9_-]{11})/i);
+  if (m1) return m1[1];
+  const m2 = s.match(/^https?:\/\/(?:www\.|m\.)?youtube\.com\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{11})/i);
+  if (m2) return m2[1];
+  const m3 = s.match(/^https?:\/\/youtu\.be\/([A-Za-z0-9_-]{11})/i);
+  if (m3) return m3[1];
+  return '';
+}
+
+function detectInboxPlatform_(url) {
+  const s = String(url || '').toLowerCase();
+  if (/^https?:\/\/(?:mp\.weixin\.qq\.com|w\.url\.cn)\//.test(s)) return '微信公众号';
+  if (/^https?:\/\/(?:www\.)?(?:xiaohongshu\.com|xhslink\.com)\//.test(s)) return '小红书';
+  if (/^https?:\/\/(?:www\.|v\.|m\.)?(?:douyin\.com|iesdouyin\.com)\//.test(s)) return '抖音';
+  if (/^https?:\/\/(?:www\.|m\.)?(?:bilibili\.com|b23\.tv)\//.test(s)) return 'B站';
+  if (/^https?:\/\/(?:www\.|zhuanlan\.)?zhihu\.com\//.test(s)) return '知乎';
+  if (/^https?:\/\/(?:www\.|m\.)?weibo\.(?:com|cn)\//.test(s)) return '微博';
+  return '';
+}
+
+function extractBalancedJsonAfter_(html, marker) {
+  const idx = html.indexOf(marker);
+  if (idx < 0) return null;
+  const start = html.indexOf('{', idx + marker.length);
+  if (start < 0) return null;
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = start; i < html.length; i++) {
+    const ch = html.charAt(i);
+    if (inStr) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(html.slice(start, i + 1));
+        } catch (_) {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function selectCaptionTrack_(tracks) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return null;
+  const langs = CONFIG.YOUTUBE_SUBTITLE_LANGS || ['zh-Hans', 'zh-CN', 'zh', 'en'];
+  for (let i = 0; i < langs.length; i++) {
+    const target = langs[i].toLowerCase();
+    // 优先人工字幕，其次自动字幕
+    const manual = tracks.find(function (t) {
+      return t && t.baseUrl && String(t.languageCode || '').toLowerCase() === target && t.kind !== 'asr';
+    });
+    if (manual) return manual;
+    const auto = tracks.find(function (t) {
+      return t && t.baseUrl && String(t.languageCode || '').toLowerCase() === target;
+    });
+    if (auto) return auto;
+    const prefixMatch = tracks.find(function (t) {
+      return t && t.baseUrl && String(t.languageCode || '').toLowerCase().indexOf(target + '-') === 0;
+    });
+    if (prefixMatch) return prefixMatch;
+  }
+  return tracks.find(function (t) {
+    return t && t.baseUrl;
+  }) || null;
+}
+
+function decodeHtmlEntities_(s) {
+  // &amp; 必须最后解码，防止 &amp;lt; 被二次反转义；支持十六进制与大码位
+  return String(s || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, function (_, hex) {
+      try {
+        return String.fromCodePoint(parseInt(hex, 16));
+      } catch (_) {
+        return '';
+      }
+    })
+    .replace(/&#(\d+);/g, function (_, n) {
+      try {
+        return String.fromCodePoint(Number(n));
+      } catch (_) {
+        return '';
+      }
+    })
+    .replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatTimestamp_(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return (m < 10 ? '0' + m : String(m)) + ':' + (r < 10 ? '0' + r : String(r));
+}
+
+function parseYouTubeCaptionsToParagraphs_(rawText) {
+  const trimmed = String(rawText || '').trim();
+  const segments = [];
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const data = JSON.parse(trimmed);
+      (data.events || []).forEach(function (ev) {
+        if (!ev || !Array.isArray(ev.segs)) return;
+        const txt = ev.segs
+          .map(function (seg) {
+            return (seg && seg.utf8) || '';
+          })
+          .join('')
+          .replace(/\r?\n+/g, ' ')
+          .trim();
+        if (txt) {
+          segments.push({ startSec: (ev.tStartMs || 0) / 1000, text: txt });
+        }
+      });
+    } catch (_) {}
+  }
+
+  if (segments.length === 0 && trimmed.indexOf('<text') >= 0) {
+    const re = /<text\b[^>]*\bstart="([^"]+)"[^>]*>([\s\S]*?)<\/text>/gi;
+    let m;
+    while ((m = re.exec(trimmed)) !== null) {
+      const txt = decodeHtmlEntities_(m[2]);
+      if (txt) {
+        segments.push({ startSec: parseFloat(m[1]) || 0, text: txt });
+      }
+    }
+  }
+
+  if (segments.length === 0) return [];
+
+  // 按 ~45 秒或 ~220 字聚合成清爽分段，避免逐秒时间戳刷屏
+  const paras = [];
+  let bucketStart = segments[0].startSec;
+  let buf = [];
+  let bufLen = 0;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const shouldFlush =
+      buf.length > 0 && (seg.startSec - bucketStart >= 45 || bufLen >= 220);
+    if (shouldFlush) {
+      paras.push('[' + formatTimestamp_(bucketStart) + '] ' + buf.join(' '));
+      bucketStart = seg.startSec;
+      buf = [];
+      bufLen = 0;
+    }
+    buf.push(seg.text);
+    bufLen += seg.text.length;
+  }
+  if (buf.length > 0) {
+    paras.push('[' + formatTimestamp_(bucketStart) + '] ' + buf.join(' '));
+  }
+  return paras;
+}
+
+function fetchYouTubeOEmbedTitle_(url) {
+  try {
+    const oembedUrl = 'https://www.youtube.com/oembed?url=' + encodeURIComponent(url) + '&format=json';
+    const resp = UrlFetchApp.fetch(oembedUrl, {
+      method: 'get',
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': USER_AGENT_ },
+    });
+    if (resp.getResponseCode() === 200) {
+      const data = JSON.parse(resp.getContentText('UTF-8'));
+      return {
+        title: (data && data.title) || '',
+        author: (data && data.author_name) || '',
+      };
+    }
+  } catch (_) {}
+  return { title: '', author: '' };
+}
+
+function parseYouTubeUrl_(videoId, originalUrl, userNote) {
+  const watchUrl = 'https://www.youtube.com/watch?v=' + encodeURIComponent(videoId) + '&hl=zh-CN';
+  const tz = CONFIG.TIMEZONE || Session.getScriptTimeZone();
+  const ym = Utilities.formatDate(new Date(), tz, 'yyyy-MM');
+  const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+
+  // 默认直走极速 oEmbed → _inbox_urls.md，避免 GAS 机房 IP 撞 YouTube BotGuard 浪费 iOS 超时窗口
+  if (!CONFIG.YOUTUBE_INLINE_CAPTIONS) {
+    const oembed = fetchYouTubeOEmbedTitle_(originalUrl);
+    return {
+      kind: 'inbox_fallback',
+      platformLabel: 'YouTube·待补字幕',
+      displayTitle: oembed.title || ('YouTube-' + videoId),
+      fallbackReason: '默认极速入队（回电脑交 yt-dlp / Gemini Notebook 消化，或在 CONFIG 设 YOUTUBE_INLINE_CAPTIONS=true）',
+    };
+  }
+
+  let title = '';
+  let author = 'YouTube';
+  let description = '';
+  let coverUrl = 'https://i.ytimg.com/vi/' + videoId + '/hqdefault.jpg';
+  let captionParas = [];
+  let captionLang = '';
+
+  try {
+    const resp = fetchWithRetry_(watchUrl, {
+      method: 'get',
+      muteHttpExceptions: true,
+      headers: {
+        'User-Agent': USER_AGENT_,
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      },
+    });
+    if (resp.getResponseCode() === 200) {
+      const html = resp.getContentText('UTF-8');
+      const player =
+        extractBalancedJsonAfter_(html, 'var ytInitialPlayerResponse =') ||
+        extractBalancedJsonAfter_(html, 'ytInitialPlayerResponse =');
+      if (player) {
+        const vd = player.videoDetails || {};
+        title = vd.title || title;
+        author = vd.author || author;
+        description = (vd.shortDescription || '').slice(0, 600);
+        const tracks =
+          player.captions &&
+          player.captions.playerCaptionsTracklistRenderer &&
+          player.captions.playerCaptionsTracklistRenderer.captionTracks;
+        const chosen = selectCaptionTrack_(tracks);
+        if (chosen && chosen.baseUrl) {
+          captionLang = chosen.languageCode || '';
+          const subUrl =
+            chosen.baseUrl.indexOf('fmt=') >= 0 ? chosen.baseUrl : chosen.baseUrl + '&fmt=json3';
+          // 仅允许请求 YouTube 官方 timedtext 接口（其自带官方签名参数，且绝不外发给第三方解析服务）
+          if (!/^https:\/\/(?:www\.)?youtube\.com\/api\/timedtext\?/i.test(subUrl) || subUrl.indexOf('@') >= 0) {
+            throw new Error('非官方 YouTube 字幕地址，已拒绝拉取');
+          }
+          const subResp = fetchWithRetry_(subUrl, {
+            method: 'get',
+            muteHttpExceptions: true,
+            followRedirects: false,
+            headers: { 'User-Agent': USER_AGENT_ },
+          });
+          if (subResp.getResponseCode() === 200) {
+            captionParas = parseYouTubeCaptionsToParagraphs_(subResp.getContentText('UTF-8'));
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  // 若无可用字幕（或遇到地区/同意页拦截），优雅降级进 _inbox_urls.md 待抓队列，绝不报错丢链
+  if (captionParas.length === 0) {
+    if (!title) {
+      const oembed = fetchYouTubeOEmbedTitle_(originalUrl);
+      title = oembed.title || ('YouTube-' + videoId);
+    }
+    return {
+      kind: 'inbox_fallback',
+      platformLabel: 'YouTube·待补字幕',
+      displayTitle: title,
+      fallbackReason: '无公开字幕或需桌面 yt-dlp / Gemini Notebook 消化',
+    };
+  }
+
+  const rawTitle = title || ('YouTube-' + videoId);
+  const cleanTitle = sanitizeTitle_(rawTitle);
+  const baseName = ym + '-YouTube-' + cleanTitle + '-' + videoId.slice(-6);
+
+  const blocks = [];
+  if (description) {
+    blocks.push({ type: 'h2', text: '视频简介' });
+    blocks.push({ type: 'quote', text: description });
+  }
+  blocks.push({ type: 'h2', text: '字幕全文' + (captionLang ? '（' + captionLang + '）' : '') });
+  let totalChars = 0;
+  for (let i = 0; i < captionParas.length; i++) {
+    if (totalChars + captionParas[i].length > CONFIG.MAX_TEXT_CHARS) {
+      blocks.push({ type: 'p', text: '[提示] 字幕超过字符上限已截断，完整内容请看顶部原视频链接。' });
+      break;
+    }
+    blocks.push({ type: 'p', text: captionParas[i] });
+    totalChars += captionParas[i].length;
+  }
+
+  return {
+    kind: 'youtube_transcript',
+    statusId: videoId,
+    baseName: baseName,
+    displayTitle: rawTitle,
+    author: author,
+    sourceUrl: originalUrl,
+    savedDate: today,
+    note: userNote,
+    coverUrl: coverUrl,
+    blocks: blocks,
+    tags: ['clipper', 'youtube', 'transcript'],
+  };
+}
+
+function readDriveTextFile_(file) {
+  if (!file) return '';
+  if (file.getBlob && file.getBlob().getDataAsString) {
+    return file.getBlob().getDataAsString('UTF-8');
+  }
+  if (typeof file.content === 'string') return file.content;
+  return '';
+}
+
+function inboxHasPendingUrl_(content, url) {
+  // 仅对未消费 `- [ ]` 行做精确边界匹配，防止 /demo123 误匹配 /demo12345 且允许 [x] 后按需重剪
+  const lines = String(content || '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!/^\s*-\s*\[\s\]\s+/.test(line)) continue;
+    const parts = line.split(' | ');
+    for (let j = 0; j < parts.length; j++) {
+      if (parts[j].trim() === url) return true;
+    }
+  }
+  return false;
+}
+
+function appendToInboxQueue_(targetFolder, url, platformLabel, titleHint, userNote, dedupeKey) {
+  const tz = CONFIG.TIMEZONE || Session.getScriptTimeZone();
+  const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+  const fileName = CONFIG.INBOX_FILENAME || '_inbox_urls.md';
+  const header =
+    '# 待抓链接队列（_inbox_urls.md）\n\n' +
+    '> 手机端分享的微信 / 小红书 / 抖音 / B 站 / 知乎 / 微博 / YouTube 链接先静默落盘于此。坐回电脑打开 Antigravity / Claude Code 说「消费待抓队列」即可按工作流 4B 批抓进知识池。\n\n';
+
+  const iter = targetFolder.getFilesByName(fileName);
+  const existingFile = iter.hasNext() ? iter.next() : null;
+  let current = existingFile ? readDriveTextFile_(existingFile) : header;
+
+  if (inboxHasPendingUrl_(current, url)) {
+    return {
+      ok: true,
+      mode: 'inbox_duplicate_skipped',
+      outputMode: 'inbox',
+      title: '[' + platformLabel + '] ' + (titleHint || extractDomain_(url)),
+      notifyTitle: 'ℹ️ 已在待抓队列中（跳过重复）',
+      notifyBody: '[' + platformLabel + '] ' + (titleHint || url),
+      folder: targetFolder.getName(),
+      docUrl: '',
+      mdUrl: existingFile ? existingFile.getUrl() : '',
+      imagesInserted: 0,
+      assetsSaved: 0,
+    };
+  }
+
+  const label = titleHint ? sanitizeTitle_(titleHint) : extractDomain_(url);
+  const notePart = userNote ? ' | 备注：' + String(userNote).replace(/[\r\n|]+/g, ' ').trim() : '';
+  const line = '- [ ] ' + today + ' | [' + platformLabel + '] ' + label + ' | ' + url + notePart;
+  const nextContent = (current.trim() ? current.trimEnd() + '\n' : header) + line + '\n';
+
+  let savedFile;
+  if (existingFile && existingFile.setContent) {
+    existingFile.setContent(nextContent);
+    savedFile = existingFile;
+  } else {
+    savedFile = targetFolder.createFile(fileName, nextContent, MimeType.PLAIN_TEXT);
+  }
+
+  return {
+    ok: true,
+    mode: 'inbox_queued',
+    outputMode: 'inbox',
+    dedupeKey: dedupeKey || '',
+    title: '[' + platformLabel + '] ' + label,
+    notifyTitle: '📥 已入待抓队列（' + fileName + '）',
+    notifyBody: '[' + platformLabel + '] ' + label,
+    folder: targetFolder.getName(),
+    docUrl: '',
+    mdUrl: savedFile.getUrl(),
+    imagesInserted: 0,
+    assetsSaved: 0,
+  };
+}
+
+function appendToIndexFile_(targetFolder, savedDate, relPath, tags, summaryTitle) {
+  const fileName = CONFIG.INDEX_FILENAME || '_INDEX.md';
+  const header =
+    '# 02_个人知识池 · 增量索引（_INDEX.md）\n\n' +
+    '> 由 `scripts/scan_vault.py --sync-index` 或 iOS 剪藏器自动维护。突破 200+ 篇大库文件名盲扫与云端单页 100 条分页限制。\n\n' +
+    '| 日期 | 相对路径 | 类型 / 标签 | 核心摘要 |\n' +
+    '| :--- | :--- | :--- | :--- |\n';
+
+  const iter = targetFolder.getFilesByName(fileName);
+  const existingFile = iter.hasNext() ? iter.next() : null;
+  const current = existingFile ? readDriveTextFile_(existingFile) : header;
+
+  const cleanRel = String(relPath || '').replace(/[|\r\n`]+/g, ' ').trim();
+  if (!cleanRel || current.indexOf('`' + cleanRel + '`') >= 0) {
+    return;
+  }
+  const cleanTags = Array.isArray(tags) ? tags.join(', ') : String(tags || 'clipper');
+  const cleanSum = String(summaryTitle || cleanRel).replace(/[|\r\n]+/g, ' ').trim().slice(0, 90);
+  const row = '| ' + (savedDate || '') + ' | `' + cleanRel + '` | ' + cleanTags + ' | ' + cleanSum + ' |';
+  const nextContent = (current.trim() ? current.trimEnd() + '\n' : header) + row + '\n';
+
+  if (existingFile && existingFile.setContent) {
+    existingFile.setContent(nextContent);
+  } else {
+    targetFolder.createFile(fileName, nextContent, MimeType.PLAIN_TEXT);
+  }
+}
+
 /* ==================== 解析器 B：普通公开网页 → 统一 IR ==================== */
 
 function parseGeneralWebpage_(url, userNote) {
@@ -615,13 +1109,13 @@ function parseSimpleMarkdownToBlocks_(md) {
       continue;
     }
 
-    // 兼容普通图片 ![alt](url "title") 以及包裹在链接里的图片 [![alt](imgUrl)](linkUrl)（允许 alt 内含单层 [标签]）
-    const linkedImgMatch = trimmed.match(/^\[!\[((?:[^\]\n]|\[[^\]\n]*\])*)\]\((https?:\/\/[^\s)]+)(?:\s+"[^"]*")?\)\]\((https?:\/\/[^\s)]+)\)$/);
+    // 兼容普通图片 ![alt](url "title") 以及包裹在链接里的图片 [![alt](imgUrl)](linkUrl)（非重叠字符类消除 ReDoS）
+    const linkedImgMatch = trimmed.match(/^\[!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\((https?:\/\/[^\s)]+)(?:\s+"[^"]*")?\)\]\((https?:\/\/[^\s)]+)\)$/);
     if (linkedImgMatch) {
       blocks.push({ type: 'img', alt: linkedImgMatch[1] || '配图', url: linkedImgMatch[2] });
       continue;
     }
-    const imgMatch = trimmed.match(/^!\[((?:[^\]\n]|\[[^\]\n]*\])*)\]\((https?:\/\/[^\s)]+)(?:\s+"[^"]*")?\)$/);
+    const imgMatch = trimmed.match(/^!\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\((https?:\/\/[^\s)]+)(?:\s+"[^"]*")?\)$/);
     if (imgMatch) {
       blocks.push({ type: 'img', alt: imgMatch[1] || '配图', url: imgMatch[2] });
       continue;
@@ -734,8 +1228,8 @@ function writeToMarkdown_(parsed, mdFolder, mdImageMode, imgCache, startedAt) {
 
   let assetsSaved = 0;
   let assetSubfolder = null;
-  // 混入 statusId / 6 位短哈希，根治 48 字截断导致的资产目录碰撞覆盖
-  const uniqueSeed = parsed.statusId ? String(parsed.statusId).slice(-8) : parsed.shortHash || shortHashHex_(dedupe.stem);
+  // 混入 statusId 与 dedupe.stem，根治 48 字截断碰撞及 DEDUPE_BY_NAME=false 下 _v2 误删 _v1 资产目录
+  const uniqueSeed = (parsed.statusId ? String(parsed.statusId).slice(-8) : parsed.shortHash || '') + ':' + dedupe.stem;
   const assetSlug = slugifyAssetDir_(dedupe.stem, uniqueSeed);
 
   const resolveMdImage = function (imgUrl, fileStem) {
@@ -965,13 +1459,29 @@ function computeSourceDedupeKey_(url) {
   if (xMatch) {
     return 'x:' + xMatch[1];
   }
-  // 网页去重：去掉常见追踪参数与 #fragment 后做短哈希
-  const cleaned = String(url || '')
-    .replace(/#.*$/, '')
-    .replace(/([?&])(utm_[^=&]+|fbclid|gclid|ref|spm|from|s|t)=[^&]*/gi, '$1')
-    .replace(/[?&]+$/, '')
-    .toLowerCase();
-  return 'web:' + shortHashHex_(cleaned);
+  const ytId = extractYouTubeVideoId_(url);
+  if (ytId) {
+    return 'yt:' + ytId;
+  }
+  // 网页去重：安全重拼 query（剔除常见追踪参数与 #fragment，绝不残留 ?& / && 且保留 s/t 等有效参数）
+  const noHash = String(url || '').replace(/#.*$/, '');
+  const qIdx = noHash.indexOf('?');
+  let cleaned = noHash;
+  if (qIdx >= 0) {
+    const base = noHash.slice(0, qIdx);
+    const trackingRe = /^(?:utm_[^=]+|fbclid|gclid|ref|spm|from|share_source|si)$/i;
+    const kept = noHash
+      .slice(qIdx + 1)
+      .split('&')
+      .filter(function (pair) {
+        if (!pair) return false;
+        const eqIdx = pair.indexOf('=');
+        const key = eqIdx >= 0 ? pair.slice(0, eqIdx) : pair;
+        return !trackingRe.test(key);
+      });
+    cleaned = kept.length > 0 ? base + '?' + kept.join('&') : base;
+  }
+  return 'web:' + shortHashHex_(cleaned.toLowerCase());
 }
 
 function loadSeenIndex_() {
@@ -985,15 +1495,15 @@ function loadSeenIndex_() {
   }
 }
 
-function fileStillActive_(fileId) {
-  if (!fileId) return false;
+function getActiveFileUrl_(fileId) {
+  if (!fileId) return '';
   try {
     const f = DriveApp.getFileById(fileId);
-    if (!f) return false;
-    if (f.isTrashed && f.isTrashed()) return false;
-    return true;
+    if (!f) return '';
+    if (f.isTrashed && f.isTrashed()) return '';
+    return f.getUrl ? f.getUrl() : '';
   } catch (_) {
-    return false;
+    return '';
   }
 }
 
@@ -1002,38 +1512,75 @@ function lookupSeenEntry_(dedupeKey, outputMode) {
   const entry = idx[dedupeKey];
   if (!entry) return null;
 
-  const hasDoc = entry.docId ? fileStillActive_(entry.docId) : false;
-  const hasMd = entry.mdId ? fileStillActive_(entry.mdId) : false;
+  // 兼容旧字段名 (docId/mdId/title) 与紧凑字段名 (d/m/t)
+  const docId = entry.d || entry.docId || '';
+  const mdId = entry.m || entry.mdId || '';
+  const docUrl = docId ? getActiveFileUrl_(docId) : '';
+  const mdUrl = mdId ? getActiveFileUrl_(mdId) : '';
+  const hasDoc = Boolean(docUrl);
+  const hasMd = Boolean(mdUrl);
 
-  if (outputMode === 'gdoc' && hasDoc) return entry;
-  if (outputMode === 'markdown' && hasMd) return entry;
-  if (outputMode === 'both' && hasDoc && hasMd) return entry;
-  return null;
+  const hit =
+    (outputMode === 'gdoc' && hasDoc) ||
+    (outputMode === 'markdown' && hasMd) ||
+    (outputMode === 'both' && hasDoc && hasMd);
+  if (!hit) return null;
+
+  return {
+    title: entry.t || entry.title || '',
+    docId: docId,
+    docUrl: docUrl,
+    mdId: mdId,
+    mdUrl: mdUrl,
+  };
+}
+
+function utf8ByteLength_(str) {
+  let bytes = 0;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i++; // skip low surrogate
+    } else bytes += 3;
+  }
+  return bytes;
 }
 
 function recordSeenEntry_(dedupeKey, entry) {
   try {
     const idx = loadSeenIndex_();
     const prev = idx[dedupeKey] || {};
+    // 紧凑结构：仅存截短标题与 fileId（省去冗余 URL），按真实 UTF-8 字节数严控 <= MAX_SEEN_INDEX_BYTES_（避开 GAS 9KB 硬上限）
     idx[dedupeKey] = {
-      title: entry.title || prev.title || '',
-      docId: entry.docId || prev.docId || '',
-      docUrl: entry.docUrl || prev.docUrl || '',
-      mdId: entry.mdId || prev.mdId || '',
-      mdUrl: entry.mdUrl || prev.mdUrl || '',
+      t: String(entry.title || prev.t || prev.title || '').slice(0, 48),
+      d: entry.docId || prev.d || prev.docId || '',
+      m: entry.mdId || prev.m || prev.mdId || '',
       ts: Date.now(),
     };
-    const keys = Object.keys(idx);
-    if (keys.length > MAX_SEEN_INDEX_ENTRIES_) {
+
+    const evictOldest = function () {
+      const keys = Object.keys(idx);
+      if (keys.length <= 1) return false;
       keys.sort(function (a, b) {
         return (idx[a].ts || 0) - (idx[b].ts || 0);
       });
-      const dropCount = keys.length - MAX_SEEN_INDEX_ENTRIES_;
-      for (let i = 0; i < dropCount; i++) {
-        delete idx[keys[i]];
-      }
+      delete idx[keys[0]];
+      return true;
+    };
+
+    while (Object.keys(idx).length > MAX_SEEN_INDEX_ENTRIES_) {
+      if (!evictOldest()) break;
     }
-    PropertiesService.getScriptProperties().setProperty(SEEN_INDEX_PROP_KEY_, JSON.stringify(idx));
+    let serialized = JSON.stringify(idx);
+    while (utf8ByteLength_(serialized) > MAX_SEEN_INDEX_BYTES_) {
+      if (!evictOldest()) break;
+      serialized = JSON.stringify(idx);
+    }
+    PropertiesService.getScriptProperties().setProperty(SEEN_INDEX_PROP_KEY_, serialized);
   } catch (_) {}
 }
 
@@ -1144,11 +1691,17 @@ function fetchImageBlobCached_(imgUrl, imgCache) {
       if (imgCache) imgCache[fetchUrl] = null;
       return null;
     }
-    const resp = UrlFetchApp.fetch(currentUrl, {
-      muteHttpExceptions: true,
-      followRedirects: false,
-      headers: { 'User-Agent': USER_AGENT_ },
-    });
+    let resp;
+    try {
+      resp = UrlFetchApp.fetch(currentUrl, {
+        muteHttpExceptions: true,
+        followRedirects: false,
+        headers: { 'User-Agent': USER_AGENT_ },
+      });
+    } catch (_) {
+      if (imgCache) imgCache[fetchUrl] = null;
+      return null;
+    }
     const code = resp.getResponseCode();
     if (code >= 300 && code < 400) {
       const headers = resp.getHeaders() || {};
@@ -1199,7 +1752,7 @@ function expandShortUrlIfNeeded_(url) {
   const shortHostRe = /^https?:\/\/(?:t\.co|bit\.ly|tinyurl\.com|buff\.ly|ow\.ly|dlvr\.it|goo\.gl)\/[^\s?#]+/i;
   let current = url;
   for (let hop = 0; hop < 3 && shortHostRe.test(current); hop++) {
-    assertPublicSafeUrl_(current);
+    assertPublicSafeHost_(current);
     try {
       const resp = UrlFetchApp.fetch(current, {
         method: 'get',
@@ -1214,13 +1767,22 @@ function expandShortUrlIfNeeded_(url) {
         current = String(loc).trim();
         continue;
       }
+      // 兼容 t.co 返回 200 HTML meta refresh 跳转
+      if (code === 200) {
+        const body = resp.getContentText ? resp.getContentText('UTF-8') : '';
+        const metaMatch = String(body).match(/http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'\s>]+)/i);
+        if (metaMatch && /^https?:\/\//i.test(metaMatch[1])) {
+          current = decodeHtmlEntities_(metaMatch[1]);
+          continue;
+        }
+      }
     } catch (_) {}
     break;
   }
   return current;
 }
 
-function assertPublicSafeUrl_(url) {
+function assertPublicSafeHost_(url) {
   const m = String(url).match(/^https?:\/\/([^\/?#]+)/i);
   if (!m) {
     throw new Error('仅支持 http/https 公开链接');
@@ -1229,9 +1791,15 @@ function assertPublicSafeUrl_(url) {
     throw new Error('出于隐私与安全保护，拒绝包含认证信息（@）的链接');
   }
   const rawHost = m[1].toLowerCase();
-  const host = rawHost.startsWith('[')
+  const host = (rawHost.startsWith('[')
     ? rawHost.replace(/\]:\d+$/, ']').replace(/^\[|\]$/g, '')
-    : rawHost.replace(/:\d+$/, '');
+    : rawHost.replace(/:\d+$/, '')
+  ).replace(/\.+$/, ''); // 剥离尾点（防 localhost. / docs.google.com. 绕过）
+
+  // 拦截十进制整数 IP、十六进制 IP 与省略段短 IP（如 2130706433、0x7f000001、127.1）
+  if (/^(?:\d+|0x[0-9a-f]+)$/i.test(host) || /^\d+\.\d+(?:\.\d+)?$/.test(host)) {
+    throw new Error('出于隐私与安全保护，禁止剪藏非标准数字 IP 链接：' + host);
+  }
 
   const blockedHostPatterns = [
     /^localhost$/,
@@ -1244,6 +1812,7 @@ function assertPublicSafeUrl_(url) {
     /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./, // CGNAT / Tailscale 100.64.0.0/10
     /^::1$/,
     /^::$/,
+    /^(?:0{1,4}:){7}0{0,3}[01]$/, // 展开形态 IPv6 :: / ::1
     /^f[cd][0-9a-f]{2}:/, // IPv6 ULA fc00::/7
     /^fe[89ab][0-9a-f]:/, // IPv6 link-local fe80::/10
     /^::ffff:/, // IPv4-mapped IPv6
@@ -1255,12 +1824,19 @@ function assertPublicSafeUrl_(url) {
       throw new Error('出于隐私与安全保护，禁止剪藏内网或私有账号域链接：' + host);
     }
   }
+}
 
+function assertNoSensitiveQuery_(url) {
   // 同时校验 ?query 和 #fragment 中的敏感鉴权参数
   const sensitiveRe = /(?:^|[?&#])(?:token|access_token|id_token|auth|sig|signature|secret|password|api_key|apikey|x-amz-signature|x-amz-credential|x-goog-signature)=/i;
   if (sensitiveRe.test(String(url))) {
     throw new Error('链接包含疑似敏感鉴权参数（token/sig/auth/apikey），已拒绝发送给第三方解析服务');
   }
+}
+
+function assertPublicSafeUrl_(url) {
+  assertPublicSafeHost_(url);
+  assertNoSensitiveQuery_(url);
 }
 
 function resolveTargetFolder_() {
@@ -1312,7 +1888,7 @@ function errorResponse_(msg) {
 
 function normalizeOutputMode_(raw) {
   const v = String(raw || 'markdown').toLowerCase().trim();
-  if (v === 'gdoc' || v === 'markdown' || v === 'both') return v;
+  if (v === 'gdoc' || v === 'markdown' || v === 'both' || v === 'inbox') return v;
   return 'markdown';
 }
 
@@ -1334,13 +1910,14 @@ function parseRequestPayload_(e) {
 
 function extractFirstUrl_(input) {
   if (!input) return '';
-  const m = String(input).match(/https?:\/\/[^\s"'<>]+/i);
+  // 严格 ASCII URL 字符白名单，防止抖音/小红书分享口令中紧贴链接的中文（如 https://v.douyin.com/xxx/复制此链接）被吞入
+  const m = String(input).match(/https?:\/\/[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+/i);
   if (!m) return '';
   let url = m[0];
   // 仅剥离未配对的尾部标点，保留维基百科等链接中配对的 (...)
   while (url.length > 0) {
     const last = url.charAt(url.length - 1);
-    if (/[.,!?;:\]}'"，。！？；：）】》]/.test(last)) {
+    if (/[.,!?;:\]}'"]/.test(last)) {
       url = url.slice(0, -1);
       continue;
     }
